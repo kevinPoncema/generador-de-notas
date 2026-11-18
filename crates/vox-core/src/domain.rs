@@ -10,6 +10,7 @@ use crate::profile::Profile;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Transcript {
     pub id: i64,
+    pub title: String,
     pub source_app: String,
     pub profile: String,
     pub detected_lang: String,
@@ -21,6 +22,7 @@ pub struct Transcript {
 /// Datos requeridos para registrar una nueva transcripción.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewTranscript {
+    pub title: String,
     pub source_app: String,
     pub profile: String,
     pub detected_lang: String,

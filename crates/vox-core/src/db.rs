@@ -17,6 +17,7 @@ PRAGMA foreign_keys = ON;
 -- 1. Fuente de verdad inmutable (lo que sale de whisper.cpp)
 CREATE TABLE IF NOT EXISTS transcripts (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    title            TEXT NOT NULL DEFAULT '',
     source_app       TEXT NOT NULL,              -- "chrome", "zoom", "teams", "obs"
     profile          TEXT NOT NULL DEFAULT 'general', -- "clase", "reunion", "charla"
     detected_lang    TEXT NOT NULL DEFAULT 'es',
@@ -94,6 +95,22 @@ impl Database {
         self.conn
             .execute_batch(SCHEMA_SQL)
             .context("Error al inicializar el esquema SQLite de vox-pipe")?;
+        self.ensure_transcript_title_column()?;
+        Ok(())
+    }
+
+    fn ensure_transcript_title_column(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(transcripts)")?;
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        if !columns.iter().any(|col| col == "title") {
+            self.conn.execute(
+                "ALTER TABLE transcripts ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -101,10 +118,11 @@ impl Database {
     pub fn insert_transcript(&self, item: &NewTranscript) -> Result<i64> {
         self.conn.execute(
             r#"
-            INSERT INTO transcripts (source_app, profile, detected_lang, raw_text, audio_duration_s)
-            VALUES (?1, ?2, ?3, ?4, ?5)
+            INSERT INTO transcripts (title, source_app, profile, detected_lang, raw_text, audio_duration_s)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
             "#,
             params![
+                item.title,
                 item.source_app,
                 item.profile,
                 item.detected_lang,
@@ -120,25 +138,46 @@ impl Database {
         self.conn
             .query_row(
                 r#"
-                SELECT id, source_app, profile, detected_lang, raw_text, audio_duration_s, created_at
+                SELECT id, title, source_app, profile, detected_lang, raw_text, audio_duration_s, created_at
                 FROM transcripts
                 WHERE id = ?1
                 "#,
                 params![id],
-                |row| {
-                    Ok(Transcript {
-                        id: row.get(0)?,
-                        source_app: row.get(1)?,
-                        profile: row.get(2)?,
-                        detected_lang: row.get(3)?,
-                        raw_text: row.get(4)?,
-                        audio_duration_s: row.get(5)?,
-                        created_at: row.get(6)?,
-                    })
-                },
+                Self::map_transcript_row,
             )
             .optional()
             .context("Error consultando transcripción por ID")
+    }
+
+    pub fn list_transcripts(&self, limit: usize) -> Result<Vec<Transcript>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, title, source_app, profile, detected_lang, raw_text, audio_duration_s, created_at
+            FROM transcripts
+            ORDER BY id DESC
+            LIMIT ?1
+            "#,
+        )?;
+
+        let rows = stmt.query_map(params![limit as i64], Self::map_transcript_row)?;
+        let mut items = Vec::new();
+        for item in rows {
+            items.push(item?);
+        }
+        Ok(items)
+    }
+
+    fn map_transcript_row(row: &Row<'_>) -> rusqlite::Result<Transcript> {
+        Ok(Transcript {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            source_app: row.get(2)?,
+            profile: row.get(3)?,
+            detected_lang: row.get(4)?,
+            raw_text: row.get(5)?,
+            audio_duration_s: row.get(6)?,
+            created_at: row.get(7)?,
+        })
     }
 
     /// Encola un nuevo trabajo en estado PENDING y retorna su ID.
@@ -305,6 +344,7 @@ mod tests {
         let db = Database::open_in_memory()?;
 
         let transcript_id = db.insert_transcript(&NewTranscript {
+            title: "Clase sistemas distribuidos".to_string(),
             source_app: "chrome".to_string(),
             profile: "clase".to_string(),
             detected_lang: "en".to_string(),
@@ -315,8 +355,13 @@ mod tests {
         let stored = db
             .get_transcript(transcript_id)?
             .expect("La transcripción debería existir");
+        assert_eq!(stored.title, "Clase sistemas distribuidos");
         assert_eq!(stored.source_app, "chrome");
         assert_eq!(stored.profile, "clase");
+
+        let listed = db.list_transcripts(10)?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, transcript_id);
 
         let job_id = db.enqueue_job(&NewJob {
             transcript_id,
@@ -349,6 +394,34 @@ mod tests {
         let metrics = db.list_metrics_for_job(job_id)?;
         assert_eq!(metrics.len(), 1);
         assert_eq!(metrics[0].provider, "local-nllb");
+        Ok(())
+    }
+
+    #[test]
+    fn test_migrates_legacy_transcripts_table_without_title() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE transcripts (
+                id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_app       TEXT NOT NULL,
+                profile          TEXT NOT NULL DEFAULT 'general',
+                detected_lang    TEXT NOT NULL DEFAULT 'es',
+                raw_text         TEXT NOT NULL,
+                audio_duration_s INTEGER NOT NULL,
+                created_at       TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            INSERT INTO transcripts (source_app, profile, detected_lang, raw_text, audio_duration_s)
+            VALUES ('chrome', 'clase', 'es', '[00:00:00] Dato previo', 45);
+            "#,
+        )?;
+
+        let db = Database { conn };
+        db.init_schema()?;
+
+        let stored = db.get_transcript(1)?.expect("Debe conservar fila previa");
+        assert_eq!(stored.title, "");
+        assert_eq!(stored.raw_text, "[00:00:00] Dato previo");
         Ok(())
     }
 }
