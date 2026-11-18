@@ -1,0 +1,250 @@
+# Guía de Uso de `vox-pipe`
+
+Esta guía explica paso a paso cómo compilar y usar todo lo que está implementado hasta ahora, sin necesidad de conocer Rust.
+
+---
+
+## 1. Requisitos previos
+
+- **Docker** y **Docker Compose** (para compilar los binarios sin instalar compiladores en tu PC).
+- En Linux, servidor de audio **PipeWire** (con `pipewire-pulse`, activo por defecto en Ubuntu 24.04) o **PulseAudio** para capturar audio en vivo.
+- Un modelo de **Whisper** descargado (ver paso 3).
+- Una API Key de **Gemini** y/o **DeepSeek** (solo necesaria para `vox-worker`, no para transcribir con `vox-ingestor`).
+
+---
+
+## 2. Configurar variables de entorno (`.env`)
+
+En la carpeta `vox-pipe/` ya existe un archivo `.env` (y su plantilla `.env.example`). Ábrelo y ajusta tus valores:
+
+```env
+GEMINI_API_KEY=tu_api_key_de_gemini
+DEEPSEEK_API_KEY=tu_api_key_de_deepseek
+
+OBSIDIAN_VAULT_PATH=/ruta/a/tu/VaultDeObsidian
+VOX_DB_PATH=./data/vox_pipe.db
+VOX_PROFILES_DIR=./profiles
+WHISPER_MODEL_PATH=./models/ggml-base.bin
+
+RUST_LOG=info
+```
+
+> Si el archivo SQLite indicado en `VOX_DB_PATH` no existe, `vox-ingestor` o `vox-worker` lo crean automáticamente junto con sus tablas (`transcripts`, `jobs`, `metrics`).
+
+---
+
+## 3. Compilar los binarios con Docker
+
+Todos los comandos se ejecutan desde `vox-pipe/`.
+
+```bash
+# Construir la imagen de compilación (solo la primera vez o si cambias Dockerfile.builder)
+docker compose build builder
+
+# Compilar en modo desarrollo (rápido para probar)
+HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose run --rm builder cargo build --workspace
+
+# Compilar en modo producción/release (MUCHO más rápido al ejecutar whisper.cpp)
+HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose run --rm builder cargo build --workspace --release
+```
+
+Los ejecutables quedarán listos en tu máquina:
+- Desarrollo: `./target/debug/vox-ingestor` y `./target/debug/vox-worker`
+- Release (recomendado para uso real): `./target/release/vox-ingestor` y `./target/release/vox-worker`
+
+---
+
+## 4. Descargar un modelo local de `whisper.cpp`
+
+Usa el script incluido desde `vox-pipe/`:
+
+```bash
+./scripts/download-whisper-model.sh tiny
+```
+
+Modelos disponibles que puedes pasar al script:
+
+| Modelo | Peso aprox. | Uso recomendado |
+|---|---|---|
+| `tiny` | ~75 MB | Pruebas rápidas y equipos con muy poca RAM/CPU. |
+| `base` | ~142 MB | Buen equilibrio velocidad/calidad para español e inglés. |
+| `small` | ~466 MB | Muy buena precisión en español para clases y reuniones. |
+| `medium` | ~1.5 GB | Alta precisión (más lento en CPU). |
+| `large-v3-turbo` | ~1.6 GB | Máxima calidad con velocidad optimizada. |
+
+El archivo se guarda en `vox-pipe/models/ggml-<modelo>.bin`.
+
+---
+
+## 5. Usar `vox-ingestor` (Captura y Transcripción)
+
+`vox-ingestor` utiliza el **Flujo B (Diferido)**: durante toda la sesión solo graba el audio con consumo mínimo de CPU y **nunca se detiene por silencios largos** (por ejemplo, un descanso de 20 minutos). La grabación termina **únicamente cuando tú se lo indicas**.
+
+> Para capturar audio real de tu PC Linux, ejecuta el binario directamente en tu host (no dentro del contenedor Docker).
+
+### 5.1. Capturar TODO el audio del sistema (sin excepciones)
+
+```bash
+./target/release/vox-ingestor \
+  --source system \
+  --profile reunion \
+  --trim-silence \
+  --language es \
+  --model-path ./models/ggml-base.bin
+```
+
+### 5.2. Capturar únicamente una aplicación específica
+
+La aplicación debe estar reproduciendo audio al momento de iniciar `vox-ingestor` (por ejemplo, una pestaña de Chrome, Zoom, Teams o OBS). Al terminar, `vox-ingestor` devuelve el audio de la app a tu salida normal automáticamente.
+
+```bash
+./target/release/vox-ingestor \
+  --source app:chrome \
+  --profile clase \
+  --trim-silence \
+  --keep-audio ./grabaciones/clase_hoy.wav \
+  --language es \
+  --model-path ./models/ggml-base.bin
+```
+
+### 5.3. Controles interactivos durante la grabación
+
+Mientras `vox-ingestor` está grabando, puedes controlar la sesión desde la terminal:
+
+| Comando | Acción |
+|---|---|
+| `p` + Enter | **Pausa** la grabación (descarta audio temporalmente). Volver a escribir `p` + Enter **reanuda**. |
+| `r` + Enter | **Reanuda** explícitamente si estaba en pausa. |
+| `q` + Enter | **Finaliza** la captura, cierra el audio, muestra la barra de progreso y corre `whisper.cpp`. |
+| `Ctrl+C` | Igual que `q`: detiene limpiamente la captura y lanza la transcripción sin perder datos. |
+
+Cuando presionas `q` o `Ctrl+C`:
+1. Se cierra el archivo `.wav` (ya normalizado a 16 kHz Mono y con los silencios largos recortados si usaste `--trim-silence`).
+2. Aparece una barra de progreso animada en consola mientras `whisper.cpp` procesa el audio.
+3. Al completar, imprime la transcripción con timestamps `[HH:MM:SS]`, la guarda en la tabla `transcripts` de SQLite y encola el trabajo en `jobs`.
+4. Si no pasaste `--keep-audio`, borra el `.wav` temporal automáticamente.
+
+### 5.4. Transcribir un archivo `.wav` que ya tengas grabado
+
+```bash
+./target/release/vox-ingestor \
+  --source wav \
+  --profile charla \
+  --language auto \
+  --model-path ./models/ggml-tiny.bin \
+  --input-wav ./mi_audio.wav
+```
+
+### 5.5. Solicitar traducción antes de generar la nota
+
+Si el audio está en inglés (u otro idioma) y quieres encolar primero un job de traducción:
+
+```bash
+./target/release/vox-ingestor \
+  --source app:chrome \
+  --profile clase \
+  --translate-to es \
+  --trim-silence \
+  --model-path ./models/ggml-base.bin
+```
+
+### 5.6. Probar el flujo SQLite sin audio ni Whisper (`--dry-run`)
+
+```bash
+./target/debug/vox-ingestor --source system --profile clase --dry-run
+```
+
+### Referencia completa de flags de `vox-ingestor`
+
+| Flag | Por defecto | Descripción |
+|---|---|---|
+| `--source <fuente>` (alias `--app`) | `system` | `system` / `all` para todo el sistema, o `app:<nombre>` / `<nombre>` para aislar una app. |
+| `--profile <nombre>` | `clase` | Nombre del archivo TOML en `profiles/` (`clase`, `reunion`, `charla`). |
+| `--trim-silence` | `false` | Descarta silencios prolongados del audio final sin detener la grabación. |
+| `--silence-margin-ms <ms>` | `1500` | Milisegundos de silencio natural que se conservan tras cada frase cuando `--trim-silence` está activo. |
+| `--keep-audio <ruta.wav>` | *(temporal)* | Conserva el archivo `.wav` grabado (16 kHz Mono) en la ruta indicada. |
+| `--input-wav <ruta.wav>` | *(ninguno)* | Omite la captura en vivo y transcribe directamente un archivo `.wav` existente. |
+| `--translate-to <idioma>` | *(ninguno)* | Si se indica (ej. `es`), encola un job `TRANSLATE` previo a `SYNTHESIZE_MD`. |
+| `--model-path <ruta.bin>` | `$WHISPER_MODEL_PATH` | Ruta al modelo GGML de `whisper.cpp`. |
+| `--language <cod>` | `auto` | Código ISO-639-1 (`es`, `en`, etc.) o `auto` para detección automática. |
+| `--threads <N>` | *(automático, máx. 8)* | Hilos de CPU asignados a `whisper.cpp`. |
+| `--db-path <ruta.db>` | `$VOX_DB_PATH` | Ruta a la base de datos SQLite compartida. |
+| `--profiles-dir <dir>` | `$VOX_PROFILES_DIR` | Carpeta donde viven los perfiles `.toml`. |
+| `--dry-run` | `false` | Inserta una transcripción ficticia para validar SQLite y `vox-worker`. |
+
+---
+
+## 6. Usar `vox-worker` (Generación de notas en Obsidian)
+
+`vox-worker` lee los trabajos pendientes (`PENDING`) de SQLite, consulta notas previas de tu Vault con BM25 para sugerir enlaces `[[Nota]]`, llama a **Gemini** (con fallback automático a **DeepSeek**) y escribe el archivo `.md` final.
+
+### Ejecutar en segundo plano (polling continuo)
+
+```bash
+./target/release/vox-worker
+```
+
+Detener con `Ctrl+C`.
+
+### Procesar los trabajos pendientes y salir (`--once`)
+
+```bash
+./target/release/vox-worker \
+  --db-path ./data/vox_pipe.db \
+  --vault-path /ruta/a/tu/VaultDeObsidian \
+  --once
+```
+
+### Referencia de flags de `vox-worker`
+
+| Flag | Por defecto | Descripción |
+|---|---|---|
+| `--db-path <ruta.db>` | `$VOX_DB_PATH` | Base de datos SQLite compartida con `vox-ingestor`. |
+| `--profiles-dir <dir>` | `$VOX_PROFILES_DIR` | Carpeta con los perfiles TOML. |
+| `--vault-path <dir>` | `$OBSIDIAN_VAULT_PATH` | Carpeta raíz de tu Vault de Obsidian. |
+| `--poll-interval-ms <ms>` | `1500` | Cada cuántos milisegundos revisa la cola cuando está vacía. |
+| `--once` | `false` | Procesa la cola actual y termina al vaciarla. |
+
+---
+
+## 7. Personalizar o crear perfiles (`profiles/*.toml`)
+
+Puedes editar [clase.toml](../profiles/clase.toml), [reunion.toml](../profiles/reunion.toml), [charla.toml](../profiles/charla.toml) o crear uno nuevo (ej. `profiles/entrevista.toml`) sin recompilar el proyecto:
+
+```toml
+name = "entrevista"
+description = "Notas de entrevistas técnicas"
+output_subdir = "Entrevistas"
+default_language = "es"
+tags = ["entrevista", "reclutamiento"]
+
+[audio]
+silence_threshold_rms = 0.01
+chunk_duration_secs = 30
+
+[prompt]
+system = """
+Resume los puntos fuertes, debilidades y respuestas clave del candidato en formato Obsidian.
+"""
+sections = [
+    "Perfil del Candidato",
+    "Puntos Fuertes",
+    "Áreas de Mejora",
+    "Conclusión",
+]
+```
+
+Luego úsalo directamente con `--profile entrevista`.
+
+---
+
+## 8. Solución de problemas frecuentes
+
+- **"No se encontró ninguna aplicación activa reproduciendo audio que coincida con '...'"**:  
+  Con `--source app:<nombre>`, la app debe tener un flujo de audio activo al iniciar la grabación. Reproduce audio en esa app antes de lanzar el comando, o usa `--source system`.
+- **"No se encontró el modelo de Whisper"**:  
+  Ejecuta `./scripts/download-whisper-model.sh base` o apunta `--model-path` al archivo `.bin` que descargaste.
+- **"No hay API keys válidas configuradas" en `vox-worker`**:  
+  Verifica que `GEMINI_API_KEY` o `DEEPSEEK_API_KEY` en `.env` tengan una clave real (no el texto de ejemplo).
+- **Errores de permisos en `target/` tras compilar con Docker**:  
+  Pasa siempre `HOST_UID=$(id -u) HOST_GID=$(id -g)` delante de `docker compose run`.
