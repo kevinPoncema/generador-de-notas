@@ -7,6 +7,7 @@ use vox_core::JobType;
 
 use crate::audio_file::load_wav_as_16khz_mono;
 use crate::control::{SessionCommand, SessionControl};
+use crate::presenter::derive_title;
 use crate::progress::ProgressReporter;
 use crate::recorder::{FinishedRecording, RecordingStats, SilenceTrimConfig, WavStreamRecorder};
 use crate::repository::{PersistedIngestion, TranscriptRepository};
@@ -14,6 +15,7 @@ use crate::source::CaptureSource;
 
 #[derive(Debug, Clone)]
 pub struct IngestionConfig {
+    pub title: Option<String>,
     pub source: CaptureSource,
     pub profile_name: String,
     pub translate_to: Option<String>,
@@ -32,6 +34,9 @@ pub enum IngestionOutcome {
         detected_lang: String,
     },
     Completed {
+        title: String,
+        profile_name: String,
+        source_app: String,
         stats: RecordingStats,
         transcription: TranscriptionResult,
         transcript_id: i64,
@@ -96,9 +101,12 @@ where
             });
         }
 
-        let persisted = self.persist_transcription(config, &transcription)?;
+        let (title, persisted) = self.persist_transcription(config, &transcription)?;
 
         Ok(IngestionOutcome::Completed {
+            title,
+            profile_name: config.profile_name.clone(),
+            source_app: config.source.label(),
             stats: recording.stats,
             transcription,
             transcript_id: persisted.transcript_id,
@@ -136,9 +144,12 @@ where
             });
         }
 
-        let persisted = self.persist_transcription(config, &transcription)?;
+        let (title, persisted) = self.persist_transcription(config, &transcription)?;
 
         Ok(IngestionOutcome::Completed {
+            title,
+            profile_name: config.profile_name.clone(),
+            source_app: config.source.label(),
             stats,
             transcription,
             transcript_id: persisted.transcript_id,
@@ -248,17 +259,27 @@ where
         &self,
         config: &IngestionConfig,
         transcription: &TranscriptionResult,
-    ) -> Result<PersistedIngestion> {
+    ) -> Result<(String, PersistedIngestion)> {
+        let source_app = config.source.label();
+        let title = derive_title(
+            config.title.as_deref(),
+            &config.profile_name,
+            &source_app,
+            &transcription.text,
+        );
         let new_transcript = NewTranscript {
-            source_app: config.source.label(),
+            title: title.clone(),
+            source_app,
             profile: config.profile_name.clone(),
             detected_lang: transcription.detected_lang.clone(),
             raw_text: transcription.text.clone(),
             audio_duration_s: transcription.audio_duration_s,
         };
 
-        self.repository
-            .save_and_enqueue(&new_transcript, config.translate_to.as_deref())
+        let persisted = self
+            .repository
+            .save_and_enqueue(&new_transcript, config.translate_to.as_deref())?;
+        Ok((title, persisted))
     }
 
     fn cleanup_audio_if_temporary(&self, wav_path: &Path, keep_audio: bool) {
@@ -458,6 +479,7 @@ mod tests {
 
     fn base_config(trim_silence: bool) -> IngestionConfig {
         IngestionConfig {
+            title: None,
             source: CaptureSource::System,
             profile_name: "reunion".to_string(),
             translate_to: None,

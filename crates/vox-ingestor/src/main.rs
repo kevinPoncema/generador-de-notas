@@ -1,6 +1,7 @@
 mod audio_file;
 mod control;
 mod orchestrator;
+mod presenter;
 mod progress;
 mod recorder;
 mod repository;
@@ -13,28 +14,32 @@ mod linux_pulse;
 #[cfg(target_os = "windows")]
 mod windows_wasapi;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use clap::Parser;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::warn;
 use tracing_subscriber::EnvFilter;
-use vox_core::domain::{AudioCapturer, AudioChunk, NewTranscript};
+use vox_core::domain::{AudioCapturer, AudioChunk, NewTranscript, TranscriptionResult};
 use vox_core::{Database, Profile};
 
 use crate::control::CliSessionController;
 use crate::orchestrator::{IngestionConfig, IngestionOrchestrator, IngestionOutcome};
+use crate::presenter::{
+    derive_title, format_completion_summary, format_transcript_list, format_transcript_view,
+    CompletionSummaryInput,
+};
 use crate::progress::SimulatedProgressBar;
-use crate::recorder::SilenceTrimConfig;
-use crate::repository::{SqliteTranscriptRepository, TranscriptRepository};
+use crate::recorder::{RecordingStats, SilenceTrimConfig};
+use crate::repository::{SqliteTranscriptRepository, TranscriptQuery, TranscriptRepository};
 use crate::source::CaptureSource;
 use crate::whisper::{WhisperConfig, WhisperTranscriber};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "vox-ingestor",
-    about = "Captura audio diferido (sistema completo o por app), recorta silencios opcionalmente y transcribe al finalizar con whisper.cpp"
+    about = "Captura audio diferido (sistema completo o por app), recorta silencios opcionalmente, transcribe con whisper.cpp y consulta transcripciones guardadas"
 )]
 struct Cli {
     #[arg(long, alias = "app", default_value = "system")]
@@ -42,6 +47,9 @@ struct Cli {
 
     #[arg(long, default_value = "clase")]
     profile: String,
+
+    #[arg(long)]
+    title: Option<String>,
 
     #[arg(long)]
     translate_to: Option<String>,
@@ -73,6 +81,15 @@ struct Cli {
     #[arg(long, env = "VOX_PROFILES_DIR", default_value = "./profiles")]
     profiles_dir: PathBuf,
 
+    #[arg(long, value_name = "ID")]
+    show_transcript: Option<i64>,
+
+    #[arg(long, default_value_t = false)]
+    list_transcripts: bool,
+
+    #[arg(long, default_value_t = 20)]
+    list_limit: usize,
+
     #[arg(long, default_value_t = false)]
     dry_run: bool,
 }
@@ -94,13 +111,32 @@ async fn main() -> Result<()> {
     init_runtime();
 
     let cli = Cli::parse();
-    let source = CaptureSource::from_str(&cli.source)?;
-    let profile = Profile::load_by_name(&cli.profiles_dir, &cli.profile)?;
     let db = Database::open(&cli.db_path)?;
     let repository = SqliteTranscriptRepository::new(db);
 
+    if let Some(transcript_id) = cli.show_transcript {
+        let output = render_transcript_by_id(&repository, transcript_id)?;
+        println!("{output}");
+        return Ok(());
+    }
+
+    if cli.list_transcripts {
+        let output = render_recent_transcripts(&repository, cli.list_limit)?;
+        println!("{output}");
+        return Ok(());
+    }
+
+    let source = CaptureSource::from_str(&cli.source)?;
+    let profile = Profile::load_by_name(&cli.profiles_dir, &cli.profile)?;
+
     if cli.dry_run {
-        return run_dry_run(&repository, &source, &profile, cli.translate_to.as_deref());
+        return run_dry_run(
+            &repository,
+            &source,
+            &profile,
+            cli.title.as_deref(),
+            cli.translate_to.as_deref(),
+        );
     }
 
     let config = build_ingestion_config(&cli, &source, &profile);
@@ -132,12 +168,25 @@ fn init_runtime() {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
+fn render_transcript_by_id(query: &dyn TranscriptQuery, transcript_id: i64) -> Result<String> {
+    let transcript = query
+        .find_transcript(transcript_id)?
+        .ok_or_else(|| anyhow!("No existe ninguna transcripción con ID {transcript_id}"))?;
+    Ok(format_transcript_view(&transcript))
+}
+
+fn render_recent_transcripts(query: &dyn TranscriptQuery, limit: usize) -> Result<String> {
+    let items = query.list_transcripts(limit)?;
+    Ok(format_transcript_list(&items))
+}
+
 fn build_ingestion_config(
     cli: &Cli,
     source: &CaptureSource,
     profile: &Profile,
 ) -> IngestionConfig {
     IngestionConfig {
+        title: cli.title.clone(),
         source: source.clone(),
         profile_name: profile.name.clone(),
         translate_to: cli.translate_to.clone(),
@@ -169,30 +218,45 @@ fn run_dry_run(
     repository: &SqliteTranscriptRepository,
     source: &CaptureSource,
     profile: &Profile,
+    explicit_title: Option<&str>,
     translate_to: Option<&str>,
 ) -> Result<()> {
     let sample_text = format!(
         "[00:00:00] Transcripción de prueba desde '{}' con perfil '{}'.",
         source, profile.name
     );
+    let source_app = source.label();
+    let title = derive_title(explicit_title, &profile.name, &source_app, &sample_text);
 
     let persisted = repository.save_and_enqueue(
         &NewTranscript {
-            source_app: source.label(),
+            title: title.clone(),
+            source_app: source_app.clone(),
             profile: profile.name.clone(),
             detected_lang: profile.default_language.clone(),
-            raw_text: sample_text,
+            raw_text: sample_text.clone(),
             audio_duration_s: 15,
         },
         translate_to,
     )?;
 
-    info!(
-        transcript_id = persisted.transcript_id,
-        job_id = persisted.job_id,
-        job_type = %persisted.job_type,
-        "Dry-run completado"
-    );
+    let transcription = TranscriptionResult {
+        detected_lang: profile.default_language.clone(),
+        text: sample_text,
+        audio_duration_s: 15,
+    };
+    let summary = format_completion_summary(&CompletionSummaryInput {
+        transcript_id: persisted.transcript_id,
+        job_id: persisted.job_id,
+        job_type: persisted.job_type,
+        title: &title,
+        profile_name: &profile.name,
+        source_app: &source_app,
+        stats: RecordingStats::default(),
+        transcription: &transcription,
+        kept_audio_path: None,
+    });
+    println!("\n{summary}\n");
     Ok(())
 }
 
@@ -216,6 +280,9 @@ fn report_outcome(outcome: IngestionOutcome) {
             );
         }
         IngestionOutcome::Completed {
+            title,
+            profile_name,
+            source_app,
             stats,
             transcription,
             transcript_id,
@@ -223,20 +290,18 @@ fn report_outcome(outcome: IngestionOutcome) {
             job_type,
             kept_audio_path,
         } => {
-            println!(
-                "\n--- Transcripción ({}) ---\n{}\n",
-                transcription.detected_lang, transcription.text
-            );
-            info!(
+            let summary = format_completion_summary(&CompletionSummaryInput {
                 transcript_id,
                 job_id,
-                job_type = %job_type,
-                total_s = format!("{:.1}", stats.total_duration_s()),
-                kept_s = format!("{:.1}", stats.kept_duration_s()),
-                trimmed_silence_s = format!("{:.1}", stats.trimmed_silence_duration_s()),
-                kept_audio = ?kept_audio_path,
-                "Ingesta diferida completada y encolada en SQLite"
-            );
+                job_type,
+                title: &title,
+                profile_name: &profile_name,
+                source_app: &source_app,
+                stats,
+                transcription: &transcription,
+                kept_audio_path: kept_audio_path.as_deref(),
+            });
+            println!("\n{summary}\n");
         }
     }
 }
@@ -257,5 +322,37 @@ fn build_platform_capturer(source: CaptureSource) -> Result<Box<dyn AudioCapture
         Err(anyhow::anyhow!(
             "Captura de audio no soportada en esta plataforma para '{source}'"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_existing_transcript_and_errors_when_missing() -> Result<()> {
+        let repo = SqliteTranscriptRepository::new(Database::open_in_memory()?);
+        let persisted = repo.save_and_enqueue(
+            &NewTranscript {
+                title: "Clase Rust".to_string(),
+                source_app: "chrome".to_string(),
+                profile: "clase".to_string(),
+                detected_lang: "es".to_string(),
+                raw_text: "[00:00:00] Propiedad y préstamos en Rust".to_string(),
+                audio_duration_s: 90,
+            },
+            None,
+        )?;
+
+        let shown = render_transcript_by_id(&repo, persisted.transcript_id)?;
+        assert!(shown.contains("Clase Rust"));
+        assert!(shown.contains("[00:00:00] Propiedad y préstamos en Rust"));
+
+        let missing = render_transcript_by_id(&repo, 999).unwrap_err();
+        assert!(missing.to_string().contains("999"));
+
+        let listed = render_recent_transcripts(&repo, 10)?;
+        assert!(listed.contains("Clase Rust"));
+        Ok(())
     }
 }

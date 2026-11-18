@@ -1,5 +1,5 @@
 use anyhow::Result;
-use vox_core::{Database, JobType, NewJob, NewTranscript};
+use vox_core::{Database, JobType, NewJob, NewTranscript, Transcript};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedIngestion {
@@ -14,6 +14,11 @@ pub trait TranscriptRepository: Send {
         transcript: &NewTranscript,
         translate_to: Option<&str>,
     ) -> Result<PersistedIngestion>;
+}
+
+pub trait TranscriptQuery: Send {
+    fn find_transcript(&self, id: i64) -> Result<Option<Transcript>>;
+    fn list_transcripts(&self, limit: usize) -> Result<Vec<Transcript>>;
 }
 
 pub struct SqliteTranscriptRepository {
@@ -54,6 +59,16 @@ impl TranscriptRepository for SqliteTranscriptRepository {
     }
 }
 
+impl TranscriptQuery for SqliteTranscriptRepository {
+    fn find_transcript(&self, id: i64) -> Result<Option<Transcript>> {
+        self.db.get_transcript(id)
+    }
+
+    fn list_transcripts(&self, limit: usize) -> Result<Vec<Transcript>> {
+        self.db.list_transcripts(limit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,6 +80,7 @@ mod tests {
 
         let result = repo.save_and_enqueue(
             &NewTranscript {
+                title: "Reunión semanal".to_string(),
                 source_app: "system".to_string(),
                 profile: "reunion".to_string(),
                 detected_lang: "es".to_string(),
@@ -75,8 +91,11 @@ mod tests {
         )?;
 
         assert_eq!(result.job_type, JobType::SynthesizeMd);
-        assert!(result.transcript_id > 0);
-        assert!(result.job_id > 0);
+        let found = repo
+            .find_transcript(result.transcript_id)?
+            .expect("Debe existir la transcripción");
+        assert_eq!(found.title, "Reunión semanal");
+        assert_eq!(repo.list_transcripts(10)?.len(), 1);
         Ok(())
     }
 
@@ -87,6 +106,7 @@ mod tests {
 
         let result = repo.save_and_enqueue(
             &NewTranscript {
+                title: "Distributed Systems".to_string(),
                 source_app: "chrome".to_string(),
                 profile: "clase".to_string(),
                 detected_lang: "en".to_string(),
@@ -97,6 +117,7 @@ mod tests {
         )?;
 
         assert_eq!(result.job_type, JobType::Translate);
+        assert!(repo.find_transcript(999)?.is_none());
         Ok(())
     }
 }
