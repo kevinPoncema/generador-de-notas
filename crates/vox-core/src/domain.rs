@@ -190,6 +190,16 @@ pub trait AudioCapturer: Send {
     fn read_chunk(&mut self) -> Result<Option<AudioChunk>>;
 }
 
+impl AudioCapturer for Box<dyn AudioCapturer> {
+    fn source_name(&self) -> &str {
+        (**self).source_name()
+    }
+
+    fn read_chunk(&mut self) -> Result<Option<AudioChunk>> {
+        (**self).read_chunk()
+    }
+}
+
 /// Motor de transcripción de audio 16kHz Mono a texto con timestamps.
 #[async_trait]
 pub trait Transcriber: Send + Sync {
