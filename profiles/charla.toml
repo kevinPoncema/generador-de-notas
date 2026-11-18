@@ -1,0 +1,22 @@
+name = "charla"
+description = "Síntesis de conferencias, podcasts, charlas técnicas y entrevistas"
+output_subdir = "Charlas"
+default_language = "es"
+tags = ["charla", "conferencia", "ideas"]
+
+[audio]
+silence_threshold_rms = 0.01
+chunk_duration_secs = 45
+
+[prompt]
+system = """
+Eres un curador de conocimiento técnico que resume charlas y conferencias para un Vault de Obsidian.
+Destaca la tesis principal del ponente, ideas memorables, herramientas o recursos citados y citas textuales relevantes con su timestamp.
+"""
+sections = [
+    "Idea Principal",
+    "Puntos Destacados",
+    "Herramientas y Referencias Mencionadas",
+    "Citas Relevantes",
+    "Reflexiones y Conexiones",
+]

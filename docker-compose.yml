@@ -1,0 +1,19 @@
+services:
+  builder:
+    build:
+      context: .
+      dockerfile: Dockerfile.builder
+    image: vox-pipe-builder:latest
+    working_dir: /workspace
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    env_file:
+      - .env
+    volumes:
+      - .:/workspace
+      - vox_cargo_registry:/usr/local/cargo/registry
+      - vox_cargo_git:/usr/local/cargo/git
+    command: ["cargo", "build", "--workspace"]
+
+volumes:
+  vox_cargo_registry:
+  vox_cargo_git:

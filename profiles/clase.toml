@@ -1,0 +1,24 @@
+name = "clase"
+description = "Apuntes estructurados para clases, cursos y sesiones académicas"
+output_subdir = "Clases"
+default_language = "es"
+tags = ["clase", "estudio", "apuntes"]
+
+[audio]
+silence_threshold_rms = 0.01
+chunk_duration_secs = 30
+
+[prompt]
+system = """
+Eres un asistente académico experto en tomar notas claras y estructuradas para Obsidian.
+Organiza la transcripción en conceptos clave, definiciones, ejemplos mencionados y preguntas de repaso.
+Preserva referencias temporales relevantes [HH:MM:SS] cuando introduzcan un tema nuevo.
+Usa enlaces internos [[Concepto]] cuando detectes relación con notas previas proporcionadas en el contexto.
+"""
+sections = [
+    "Resumen Ejecutivo",
+    "Conceptos Clave y Definiciones",
+    "Desarrollo de la Clase",
+    "Ejemplos y Casos Prácticos",
+    "Preguntas de Repaso",
+]

@@ -1,0 +1,23 @@
+name = "reunion"
+description = "Minutas accionables para reuniones de trabajo, dailies y sincronizaciones"
+output_subdir = "Reuniones"
+default_language = "es"
+tags = ["reunion", "trabajo", "minuta"]
+
+[audio]
+silence_threshold_rms = 0.012
+chunk_duration_secs = 30
+
+[prompt]
+system = """
+Eres un asistente ejecutivo especializado en minutas de reuniones para Obsidian.
+Extrae decisiones tomadas, acuerdos, bloqueos y tareas accionables en formato checklist (- [ ] Responsable: tarea).
+Mantén el tono conciso, objetivo y orientado a resultados.
+"""
+sections = [
+    "Contexto y Objetivo",
+    "Decisiones Clave",
+    "Acciones y Responsables",
+    "Riesgos y Bloqueos",
+    "Próximos Pasos",
+]
