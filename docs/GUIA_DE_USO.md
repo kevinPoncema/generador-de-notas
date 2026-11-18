@@ -121,21 +121,36 @@ Mientras `vox-ingestor` está grabando, puedes controlar la sesión desde la ter
 Cuando presionas `q` o `Ctrl+C`:
 1. Se cierra el archivo `.wav` (ya normalizado a 16 kHz Mono y con los silencios largos recortados si usaste `--trim-silence`).
 2. Aparece una barra de progreso animada en consola mientras `whisper.cpp` procesa el audio.
-3. Al completar, imprime la transcripción con timestamps `[HH:MM:SS]`, la guarda en la tabla `transcripts` de SQLite y encola el trabajo en `jobs`.
+3. Al completar, guarda la transcripción en SQLite, encola el trabajo en `jobs` y muestra un **resumen con el ID de base de datos, título, perfil, fuente, idioma, duración, silencio recortado, cantidad de palabras y job encolado**.
 4. Si no pasaste `--keep-audio`, borra el `.wav` temporal automáticamente.
 
-### 5.4. Transcribir un archivo `.wav` que ya tengas grabado
+### 5.4. Consultar y listar transcripciones guardadas en consola
+
+Para ver el texto completo de cualquier transcripción por su ID de SQLite:
+
+```bash
+./target/release/vox-ingestor --show-transcript 1
+```
+
+Para listar las transcripciones recientes con su ID, fecha, perfil, fuente, idioma, duración y título:
+
+```bash
+./target/release/vox-ingestor --list-transcripts
+```
+
+### 5.5. Transcribir un archivo `.wav` que ya tengas grabado
 
 ```bash
 ./target/release/vox-ingestor \
   --source wav \
   --profile charla \
+  --title "Charla de arquitectura" \
   --language auto \
   --model-path ./models/ggml-tiny.bin \
   --input-wav ./mi_audio.wav
 ```
 
-### 5.5. Solicitar traducción antes de generar la nota
+### 5.6. Solicitar traducción antes de generar la nota
 
 Si el audio está en inglés (u otro idioma) y quieres encolar primero un job de traducción:
 
@@ -148,10 +163,10 @@ Si el audio está en inglés (u otro idioma) y quieres encolar primero un job de
   --model-path ./models/ggml-base.bin
 ```
 
-### 5.6. Probar el flujo SQLite sin audio ni Whisper (`--dry-run`)
+### 5.7. Probar el flujo SQLite sin audio ni Whisper (`--dry-run`)
 
 ```bash
-./target/debug/vox-ingestor --source system --profile clase --dry-run
+./target/debug/vox-ingestor --source system --profile clase --title "Prueba inicial" --dry-run
 ```
 
 ### Referencia completa de flags de `vox-ingestor`
@@ -160,6 +175,10 @@ Si el audio está en inglés (u otro idioma) y quieres encolar primero un job de
 |---|---|---|
 | `--source <fuente>` (alias `--app`) | `system` | `system` / `all` para todo el sistema, o `app:<nombre>` / `<nombre>` para aislar una app. |
 | `--profile <nombre>` | `clase` | Nombre del archivo TOML en `profiles/` (`clase`, `reunion`, `charla`). |
+| `--title <texto>` | *(automático)* | Título personalizado para guardar en SQLite; si se omite, se genera automáticamente del inicio del texto. |
+| `--show-transcript <ID>` | *(ninguno)* | Muestra en consola los metadatos y el texto completo de la transcripción con ese ID en SQLite. |
+| `--list-transcripts` | `false` | Lista las transcripciones guardadas en SQLite con su ID, fecha, duración y título. |
+| `--list-limit <N>` | `20` | Número máximo de filas al usar `--list-transcripts`. |
 | `--trim-silence` | `false` | Descarta silencios prolongados del audio final sin detener la grabación. |
 | `--silence-margin-ms <ms>` | `1500` | Milisegundos de silencio natural que se conservan tras cada frase cuando `--trim-silence` está activo. |
 | `--keep-audio <ruta.wav>` | *(temporal)* | Conserva el archivo `.wav` grabado (16 kHz Mono) en la ruta indicada. |
