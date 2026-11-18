@@ -1,49 +1,305 @@
 #![cfg(target_os = "linux")]
 
-use anyhow::Result;
+use anyhow::{anyhow, Context, Result};
+use libpulse_binding::callbacks::ListResult;
+use libpulse_binding::context::{Context as PulseContext, FlagSet as ContextFlagSet, State as ContextState};
+use libpulse_binding::def::BufferAttr;
+use libpulse_binding::mainloop::standard::{IterateResult, Mainloop};
+use libpulse_binding::operation::{Operation, State as OperationState};
+use libpulse_binding::proplist::properties;
 use libpulse_binding::sample::{Format, Spec};
-use tracing::debug;
+use libpulse_binding::stream::Direction;
+use libpulse_simple_binding::Simple;
+use std::cell::RefCell;
+use std::rc::Rc;
 use vox_core::domain::{AudioCapturer, AudioChunk};
 
-/// Capturador de audio en Linux mediante PulseAudio / PipeWire-Pulse filtrado por aplicación/PID.
+use crate::source::CaptureSource;
+
+const CAPTURE_SAMPLE_RATE: u32 = 48_000;
+const CAPTURE_CHANNELS: u8 = 2;
+const CHUNK_DURATION_MS: usize = 100;
+const DEFAULT_SYSTEM_MONITOR: &str = "@DEFAULT_MONITOR@";
+
+struct AppIsolationGuard {
+    moved_inputs: Vec<(u32, u32)>,
+    loopback_module_id: Option<u32>,
+    null_sink_module_id: Option<u32>,
+}
+
+impl Drop for AppIsolationGuard {
+    fn drop(&mut self) {
+        let _ = restore_pulse_routing(
+            &self.moved_inputs,
+            self.loopback_module_id,
+            self.null_sink_module_id,
+        );
+    }
+}
+
 pub struct PulseAudioCapturer {
-    app_name: String,
-    sample_spec: Spec,
+    source: CaptureSource,
+    stream: Simple,
+    byte_buffer: Vec<u8>,
+    _isolation_guard: Option<AppIsolationGuard>,
 }
 
 impl PulseAudioCapturer {
-    pub fn new(app_name: impl Into<String>) -> Result<Self> {
-        let sample_spec = Spec {
-            format: Format::F32le,
-            channels: 2,
-            rate: 48_000,
+    pub fn new(source: CaptureSource) -> Result<Self> {
+        let (device_name, isolation_guard) = match &source {
+            CaptureSource::System => (DEFAULT_SYSTEM_MONITOR.to_string(), None),
+            CaptureSource::App(app_name) => {
+                let (monitor_device, guard) = setup_app_isolation(app_name)?;
+                (monitor_device, Some(guard))
+            }
         };
 
-        if !sample_spec.is_valid() {
-            anyhow::bail!("Especificación de muestra PulseAudio inválida");
+        let spec = Spec {
+            format: Format::F32le,
+            channels: CAPTURE_CHANNELS,
+            rate: CAPTURE_SAMPLE_RATE,
+        };
+        if !spec.is_valid() {
+            return Err(anyhow!("Especificación PulseAudio inválida"));
         }
 
+        let frames_per_chunk = (CAPTURE_SAMPLE_RATE as usize * CHUNK_DURATION_MS) / 1_000;
+        let bytes_per_chunk = frames_per_chunk * CAPTURE_CHANNELS as usize * std::mem::size_of::<f32>();
+
+        let buffer_attr = BufferAttr {
+            maxlength: u32::MAX,
+            tlength: u32::MAX,
+            prebuf: u32::MAX,
+            minreq: u32::MAX,
+            fragsize: bytes_per_chunk as u32,
+        };
+
+        let stream = Simple::new(
+            None,
+            "vox-ingestor",
+            Direction::Record,
+            Some(&device_name),
+            &source.to_string(),
+            &spec,
+            None,
+            Some(&buffer_attr),
+        )
+        .map_err(|err| {
+            anyhow!(
+                "No se pudo abrir el flujo de captura PulseAudio/PipeWire en '{device_name}': {err}"
+            )
+        })?;
+
         Ok(Self {
-            app_name: app_name.into(),
-            sample_spec,
+            source,
+            stream,
+            byte_buffer: vec![0_u8; bytes_per_chunk],
+            _isolation_guard: isolation_guard,
         })
     }
 }
 
 impl AudioCapturer for PulseAudioCapturer {
     fn source_name(&self) -> &str {
-        &self.app_name
+        match &self.source {
+            CaptureSource::System => "system",
+            CaptureSource::App(name) => name.as_str(),
+        }
     }
 
     fn read_chunk(&mut self) -> Result<Option<AudioChunk>> {
-        debug!(
-            app = %self.app_name,
-            rate = self.sample_spec.rate,
-            channels = self.sample_spec.channels,
-            "PulseAudioCapturer listo para conectar sink-input por PID/app"
-        );
-        // TODO: Conectar mainloop de libpulse-binding, resolver sink-input por nombre/PID
-        // y devolver buffers PCM f32 para resampling a 16kHz Mono con vox_core::dsp.
-        Ok(None)
+        self.stream
+            .read(&mut self.byte_buffer)
+            .map_err(|err| anyhow!("Error leyendo audio de PulseAudio/PipeWire: {err}"))?;
+
+        let samples: Vec<f32> = self
+            .byte_buffer
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            .collect();
+
+        Ok(Some(AudioChunk {
+            sample_rate: CAPTURE_SAMPLE_RATE,
+            channels: CAPTURE_CHANNELS as u16,
+            samples,
+        }))
     }
+}
+
+fn connect_pulse_context() -> Result<(Mainloop, PulseContext)> {
+    let mut mainloop = Mainloop::new().ok_or_else(|| anyhow!("No se pudo inicializar Mainloop PulseAudio"))?;
+    let mut context = PulseContext::new(&mainloop, "vox-ingestor-control")
+        .ok_or_else(|| anyhow!("No se pudo crear Context PulseAudio"))?;
+
+    context
+        .connect(None, ContextFlagSet::NOFLAGS, None)
+        .map_err(|err| anyhow!("Error conectando a PulseAudio/PipeWire: {err}"))?;
+
+    loop {
+        match mainloop.iterate(true) {
+            IterateResult::Quit(_) | IterateResult::Err(_) => {
+                return Err(anyhow!("Falló el bucle de conexión de PulseAudio/PipeWire"));
+            }
+            IterateResult::Success(_) => {}
+        }
+
+        match context.get_state() {
+            ContextState::Ready => return Ok((mainloop, context)),
+            ContextState::Failed | ContextState::Terminated => {
+                return Err(anyhow!("La conexión con PulseAudio/PipeWire falló o terminó"));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn wait_for_operation<T: ?Sized>(mainloop: &mut Mainloop, op: Operation<T>) -> Result<()> {
+    while op.get_state() == OperationState::Running {
+        match mainloop.iterate(true) {
+            IterateResult::Quit(_) | IterateResult::Err(_) => {
+                return Err(anyhow!("Error esperando operación de PulseAudio/PipeWire"));
+            }
+            IterateResult::Success(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn query_default_sink(mainloop: &mut Mainloop, context: &PulseContext) -> Result<String> {
+    let sink_name: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let sink_ref = Rc::clone(&sink_name);
+
+    let op = context.introspect().get_server_info(move |info| {
+        if let Some(ref default_sink) = info.default_sink_name {
+            *sink_ref.borrow_mut() = Some(default_sink.to_string());
+        }
+    });
+    wait_for_operation(mainloop, op)?;
+
+    let resolved = sink_name.borrow().clone();
+    resolved.ok_or_else(|| anyhow!("No se pudo determinar el dispositivo de salida por defecto"))
+}
+
+fn find_matching_sink_inputs(
+    mainloop: &mut Mainloop,
+    context: &PulseContext,
+    app_filter: &str,
+) -> Result<Vec<(u32, u32)>> {
+    let target = app_filter.to_ascii_lowercase();
+    let matches: Rc<RefCell<Vec<(u32, u32)>>> = Rc::new(RefCell::new(Vec::new()));
+    let matches_ref = Rc::clone(&matches);
+
+    let op = context.introspect().get_sink_input_info_list(move |item| {
+        if let ListResult::Item(info) = item {
+            let candidates = [
+                info.proplist.get_str(properties::APPLICATION_NAME),
+                info.proplist.get_str(properties::APPLICATION_PROCESS_BINARY),
+                info.proplist.get_str(properties::MEDIA_NAME),
+            ];
+            let matched = candidates
+                .into_iter()
+                .flatten()
+                .any(|value| value.to_ascii_lowercase().contains(&target));
+
+            if matched {
+                matches_ref.borrow_mut().push((info.index, info.sink));
+            }
+        }
+    });
+    wait_for_operation(mainloop, op)?;
+
+    let found = matches.borrow().clone();
+    Ok(found)
+}
+
+fn load_pulse_module(
+    mainloop: &mut Mainloop,
+    context: &PulseContext,
+    module_name: &str,
+    args: &str,
+) -> Result<u32> {
+    let loaded_id: Rc<RefCell<Option<u32>>> = Rc::new(RefCell::new(None));
+    let id_ref = Rc::clone(&loaded_id);
+
+    let mut introspector = context.introspect();
+    let op = introspector.load_module(module_name, args, move |module_index| {
+        *id_ref.borrow_mut() = Some(module_index);
+    });
+    wait_for_operation(mainloop, op)?;
+
+    let module_id = *loaded_id.borrow();
+    module_id.with_context(|| format!("No se pudo cargar el módulo PulseAudio '{module_name}'"))
+}
+
+fn setup_app_isolation(app_name: &str) -> Result<(String, AppIsolationGuard)> {
+    let (mut mainloop, context) = connect_pulse_context()?;
+    let default_sink = query_default_sink(&mut mainloop, &context)?;
+    let matching_inputs = find_matching_sink_inputs(&mut mainloop, &context, app_name)?;
+
+    if matching_inputs.is_empty() {
+        return Err(anyhow!(
+            "No se encontró ninguna aplicación activa reproduciendo audio que coincida con '{app_name}'. Asegúrate de que esté reproduciendo sonido o usa '--source system'."
+        ));
+    }
+
+    let virtual_sink = format!("vox_pipe_{}", std::process::id());
+    let null_args = format!(
+        "sink_name={virtual_sink} sink_properties=device.description=vox-pipe-{app_name}"
+    );
+    let null_sink_id = load_pulse_module(&mut mainloop, &context, "module-null-sink", &null_args)?;
+
+    let monitor_device = format!("{virtual_sink}.monitor");
+    let loopback_args = format!("source={monitor_device} sink={default_sink}");
+    let loopback_id = match load_pulse_module(&mut mainloop, &context, "module-loopback", &loopback_args) {
+        Ok(id) => id,
+        Err(err) => {
+            let _ = restore_pulse_routing(&[], None, Some(null_sink_id));
+            return Err(err);
+        }
+    };
+
+    let mut moved_inputs = Vec::new();
+    let mut introspector = context.introspect();
+    for &(input_idx, original_sink_idx) in &matching_inputs {
+        let op = introspector.move_sink_input_by_name(input_idx, &virtual_sink, None);
+        if let Err(err) = wait_for_operation(&mut mainloop, op) {
+            let _ = restore_pulse_routing(&moved_inputs, Some(loopback_id), Some(null_sink_id));
+            return Err(err);
+        }
+        moved_inputs.push((input_idx, original_sink_idx));
+    }
+
+    let guard = AppIsolationGuard {
+        moved_inputs,
+        loopback_module_id: Some(loopback_id),
+        null_sink_module_id: Some(null_sink_id),
+    };
+
+    Ok((monitor_device, guard))
+}
+
+fn restore_pulse_routing(
+    moved_inputs: &[(u32, u32)],
+    loopback_module_id: Option<u32>,
+    null_sink_module_id: Option<u32>,
+) -> Result<()> {
+    let (mut mainloop, context) = connect_pulse_context()?;
+    let mut introspector = context.introspect();
+
+    for &(input_idx, original_sink_idx) in moved_inputs {
+        let op = introspector.move_sink_input_by_index(input_idx, original_sink_idx, None);
+        let _ = wait_for_operation(&mut mainloop, op);
+    }
+
+    if let Some(id) = loopback_module_id {
+        let op = introspector.unload_module(id, |_| {});
+        let _ = wait_for_operation(&mut mainloop, op);
+    }
+
+    if let Some(id) = null_sink_module_id {
+        let op = introspector.unload_module(id, |_| {});
+        let _ = wait_for_operation(&mut mainloop, op);
+    }
+
+    Ok(())
 }

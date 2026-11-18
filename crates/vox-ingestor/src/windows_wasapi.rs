@@ -1,33 +1,32 @@
 #![cfg(target_os = "windows")]
 
-use anyhow::Result;
-use tracing::debug;
+use anyhow::{anyhow, Result};
 use vox_core::domain::{AudioCapturer, AudioChunk};
 
-/// Capturador de audio en Windows mediante WASAPI Process Loopback por PID.
+use crate::source::CaptureSource;
+
 pub struct WasapiLoopbackCapturer {
-    app_name: String,
+    source: CaptureSource,
 }
 
 impl WasapiLoopbackCapturer {
-    pub fn new(app_name: impl Into<String>) -> Result<Self> {
-        Ok(Self {
-            app_name: app_name.into(),
-        })
+    pub fn new(source: CaptureSource) -> Result<Self> {
+        Ok(Self { source })
     }
 }
 
 impl AudioCapturer for WasapiLoopbackCapturer {
     fn source_name(&self) -> &str {
-        &self.app_name
+        match &self.source {
+            CaptureSource::System => "system",
+            CaptureSource::App(name) => name.as_str(),
+        }
     }
 
     fn read_chunk(&mut self) -> Result<Option<AudioChunk>> {
-        debug!(
-            app = %self.app_name,
-            "WasapiLoopbackCapturer listo para activar AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK"
-        );
-        // TODO: Implementar ActivateAudioInterfaceAsync con AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS.
-        Ok(None)
+        Err(anyhow!(
+            "Captura WASAPI aún no implementada para '{}'",
+            self.source
+        ))
     }
 }

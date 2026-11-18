@@ -18,4 +18,5 @@ tracing-subscriber.workspace = true
 whisper-rs.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libpulse-binding = "2.28"
+libpulse-binding = "2.29"
+libpulse-simple-binding = "2.29"
