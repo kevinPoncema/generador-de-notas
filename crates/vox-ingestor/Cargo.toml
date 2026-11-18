@@ -1,0 +1,21 @@
+[package]
+name = "vox-ingestor"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+vox-core.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+dotenvy.workspace = true
+hound.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+whisper-rs.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libpulse-binding = "2.28"
