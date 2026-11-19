@@ -23,4 +23,4 @@
 | `vox-worker` — Orquestador + Gemini/OpenRouter + Obsidian | Listo | Mismo prompt para Gemini y OpenRouter (fallback), salida multi-nota con delimitadores `<<<VOX_NOTE_START>>>`, enlaces entre notas, append seguro si la nota existe y reintentos automáticos. |
 | `vox-ingestor` — Captura Windows (WASAPI) | Pendiente | Stub preparado en `crates/vox-ingestor/src/windows_wasapi.rs`. |
 | `vox-worker` — Traductor local real (NLLB/ONNX) | Pendiente | Adaptador desacoplado en `crates/vox-worker/src/translator.rs` (actualmente simulado). |
-| `vox-ingestor` — Modo `--live` (subtítulos en consola) | Pendiente | Diseñado para integrarse como modo opcional futuro. |
+| `vox-ingestor` — Modo `--live` (tiempo real + `--save-note`) | Listo | Transcribe por frases en consola sin tocar SQLite por defecto; con `--save-note` une todos los trozos y timestamps sin reprocesar audio. |

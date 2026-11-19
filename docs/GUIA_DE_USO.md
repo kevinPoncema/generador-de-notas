@@ -127,7 +127,32 @@ Cuando presionas `q` o `Ctrl+C`:
 3. Al completar, guarda la transcripción en SQLite, encola el trabajo en `jobs` y muestra un **resumen con el ID de base de datos, título, perfil, fuente, idioma, duración, silencio recortado, cantidad de palabras y job encolado**.
 4. Si no pasaste `--keep-audio`, borra el `.wav` temporal automáticamente.
 
-### 5.4. Consultar y listar transcripciones guardadas en consola
+### 5.4. Transcripción en tiempo real (`--live` y `--save-note`)
+
+Sin afectar el flujo diferido por defecto, puedes activar subtítulos en vivo en consola con `--live`:
+
+- **Solo consola (NO guarda ni genera nota)**:
+  ```bash
+  ./target/release/vox-ingestor \
+    --source system \
+    --live \
+    --language es \
+    --model-path ./models/ggml-base.bin
+  ```
+- **En vivo + generar nota al terminar (`--save-note` / `--generate-note`)**:
+  ```bash
+  ./target/release/vox-ingestor \
+    --source system \
+    --profile clase \
+    --context "Filosofia" \
+    --live \
+    --save-note \
+    --language es \
+    --model-path ./models/ggml-base.bin
+  ```
+  Al escribir `q` + Enter (o `Ctrl+C`), une todos los fragmentos y timestamps ya transcritos en una sola transcripción en SQLite y encola el job para `vox-worker` **sin volver a ejecutar Whisper sobre todo el audio**.
+
+### 5.5. Consultar y listar transcripciones guardadas en consola
 
 Para ver el texto completo de cualquier transcripción por su ID de SQLite:
 
@@ -183,7 +208,9 @@ Si el audio está en inglés (u otro idioma) y quieres encolar primero un job de
 | `--show-transcript <ID>` | *(ninguno)* | Muestra en consola los metadatos y el texto completo de la transcripción con ese ID en SQLite. |
 | `--list-transcripts` | `false` | Lista las transcripciones guardadas en SQLite con su ID, fecha, duración y título. |
 | `--list-limit <N>` | `20` | Número máximo de filas al usar `--list-transcripts`. |
-| `--trim-silence` | `false` | Descarta silencios prolongados del audio final sin detener la grabación. |
+| `--trim-silence` | `false` | Descarta silencios prolongados del audio final sin detener la grabación (modo diferido). |
+| `--live` | `false` | Activa transcripción en tiempo real por frases en consola. Por defecto **no** guarda ni encola nota. |
+| `--save-note` (alias `--generate-note`) | `false` | Usado junto a `--live`, une todos los trozos y timestamps ya transcritos en una única transcripción y encola el job al terminar sin reprocesar audio. |
 | `--silence-margin-ms <ms>` | `1500` | Milisegundos de silencio natural que se conservan tras cada frase cuando `--trim-silence` está activo. |
 | `--keep-audio <ruta.wav>` | *(temporal)* | Conserva el archivo `.wav` grabado (16 kHz Mono) en la ruta indicada. |
 | `--input-wav <ruta.wav>` | *(ninguno)* | Omite la captura en vivo y transcribe directamente un archivo `.wav` existente. |
