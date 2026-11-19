@@ -19,10 +19,10 @@ En la carpeta `vox-pipe/` ya existe un archivo `.env` (y su plantilla `.env.exam
 
 ```env
 GEMINI_API_KEY=tu_api_key_de_gemini
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite
 
 OPENROUTER_API_KEY=tu_api_key_de_openrouter
-OPENROUTER_MODEL=deepseek/deepseek-chat-v3-0324:free
+OPENROUTER_MODEL=deepseek/deepseek-v3.2
 
 OBSIDIAN_VAULT_PATH=/ruta/a/tu/VaultDeObsidian
 VOX_DB_PATH=./data/vox_pipe.db
@@ -31,6 +31,8 @@ WHISPER_MODEL_PATH=./models/ggml-base.bin
 
 RUST_LOG=info
 ```
+
+> `GEMINI_MODEL` y `OPENROUTER_MODEL` aceptan **listas separadas por comas**: `vox-worker` intenta cada modelo de Gemini en orden (degradación progresiva) y solo cae a OpenRouter si todos los modelos de Gemini fallan.
 
 > Si el archivo SQLite indicado en `VOX_DB_PATH` no existe, `vox-ingestor` o `vox-worker` lo crean automáticamente junto con sus tablas (`transcripts`, `jobs`, `metrics`).
 
