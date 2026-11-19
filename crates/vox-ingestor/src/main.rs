@@ -62,6 +62,9 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     trim_silence: bool,
 
+    #[arg(long, alias = "mic", default_value_t = false)]
+    with_mic: bool,
+
     #[arg(long, default_value_t = false)]
     live: bool,
 
@@ -154,7 +157,7 @@ async fn main() -> Result<()> {
     if cli.live {
         let live_config = build_live_config(&cli, &source, &profile);
         let transcriber = build_transcriber(&cli)?;
-        let capturer = build_platform_capturer(source)?;
+        let capturer = build_platform_capturer(source, cli.with_mic)?;
         let controller = CliSessionController::spawn();
         let mut orchestrator = LiveOrchestrator::new(
             capturer,
@@ -178,7 +181,7 @@ async fn main() -> Result<()> {
             IngestionOrchestrator::new(NoopCapturer, transcriber, controller, progress, repository);
         orchestrator.run_for_wav_file(&config, wav_path).await?
     } else {
-        let capturer = build_platform_capturer(source)?;
+        let capturer = build_platform_capturer(source, cli.with_mic)?;
         let controller = CliSessionController::spawn();
         let progress = SimulatedProgressBar::new();
         let mut orchestrator =
@@ -408,19 +411,24 @@ fn report_outcome(outcome: IngestionOutcome) {
     }
 }
 
-fn build_platform_capturer(source: CaptureSource) -> Result<Box<dyn AudioCapturer>> {
+fn build_platform_capturer(source: CaptureSource, with_mic: bool) -> Result<Box<dyn AudioCapturer>> {
     #[cfg(target_os = "linux")]
     {
-        Ok(Box::new(linux_pulse::PulseAudioCapturer::new(source)?))
+        Ok(Box::new(linux_pulse::PulseAudioCapturer::new(
+            source, with_mic,
+        )?))
     }
 
     #[cfg(target_os = "windows")]
     {
-        Ok(Box::new(windows_wasapi::WasapiLoopbackCapturer::new(source)?))
+        Ok(Box::new(windows_wasapi::WasapiLoopbackCapturer::new(
+            source, with_mic,
+        )?))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
+        let _ = with_mic;
         Err(anyhow::anyhow!(
             "Captura de audio no soportada en esta plataforma para '{source}'"
         ))

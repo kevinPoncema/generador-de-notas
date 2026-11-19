@@ -10,7 +10,7 @@ pub struct WasapiLoopbackCapturer {
 }
 
 impl WasapiLoopbackCapturer {
-    pub fn new(source: CaptureSource) -> Result<Self> {
+    pub fn new(source: CaptureSource, _with_mic: bool) -> Result<Self> {
         Ok(Self { source })
     }
 }

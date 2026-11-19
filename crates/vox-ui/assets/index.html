@@ -338,6 +338,7 @@
 
         <div class="checks">
           <label class="check-item"><input type="checkbox" id="f-trim" checked /> Recortar silencios</label>
+          <label class="check-item"><input type="checkbox" id="f-mic" /> Incluir micrófono (--with-mic)</label>
           <label class="check-item"><input type="checkbox" id="f-live" /> Tiempo real (--live)</label>
           <label class="check-item" id="wrap-save-note" style="opacity:0.5;">
             <input type="checkbox" id="f-save-note" disabled /> Guardar nota en vivo (--save-note)
@@ -510,6 +511,7 @@
             context: el("f-context").value || null,
             translate_to: el("f-translate").value || null,
             trim_silence: el("f-trim").checked,
+            with_mic: el("f-mic").checked,
             live: el("f-live").checked,
             save_note: el("f-save-note").checked,
           }),

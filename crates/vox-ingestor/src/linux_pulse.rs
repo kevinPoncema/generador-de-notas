@@ -11,7 +11,10 @@ use libpulse_binding::sample::{Format, Spec};
 use libpulse_binding::stream::Direction;
 use libpulse_simple_binding::Simple;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use vox_core::domain::{AudioCapturer, AudioChunk};
 
 use crate::source::CaptureSource;
@@ -20,6 +23,7 @@ const CAPTURE_SAMPLE_RATE: u32 = 48_000;
 const CAPTURE_CHANNELS: u8 = 2;
 const CHUNK_DURATION_MS: usize = 100;
 const DEFAULT_SYSTEM_MONITOR: &str = "@DEFAULT_MONITOR@";
+const MAX_MIC_BUFFER_SAMPLES: usize = CAPTURE_SAMPLE_RATE as usize * CAPTURE_CHANNELS as usize / 2;
 
 struct AppIsolationGuard {
     moved_inputs: Vec<(u32, u32)>,
@@ -37,15 +41,91 @@ impl Drop for AppIsolationGuard {
     }
 }
 
+struct MicMixer {
+    buffer: Arc<Mutex<VecDeque<f32>>>,
+    running: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MicMixer {
+    fn start(spec: Spec, bytes_per_chunk: usize) -> Result<Self> {
+        let buffer_attr = BufferAttr {
+            maxlength: u32::MAX,
+            tlength: u32::MAX,
+            prebuf: u32::MAX,
+            minreq: u32::MAX,
+            fragsize: bytes_per_chunk as u32,
+        };
+
+        let mic_stream = Simple::new(
+            None,
+            "vox-ingestor-mic",
+            Direction::Record,
+            None,
+            "microphone-capture",
+            &spec,
+            None,
+            Some(&buffer_attr),
+        )
+        .map_err(|err| anyhow!("No se pudo abrir el micrófono por defecto en PulseAudio/PipeWire: {err}"))?;
+
+        let buffer = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_MIC_BUFFER_SAMPLES)));
+        let running = Arc::new(AtomicBool::new(true));
+
+        let buf_ref = Arc::clone(&buffer);
+        let run_ref = Arc::clone(&running);
+
+        let worker = std::thread::spawn(move || {
+            let mut raw = vec![0_u8; bytes_per_chunk];
+            while run_ref.load(Ordering::Relaxed) {
+                if mic_stream.read(&mut raw).is_err() {
+                    break;
+                }
+                if let Ok(mut queue) = buf_ref.lock() {
+                    for chunk in raw.chunks_exact(4) {
+                        let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        if queue.len() >= MAX_MIC_BUFFER_SAMPLES {
+                            queue.pop_front();
+                        }
+                        queue.push_back(sample);
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            buffer,
+            running,
+            worker: Some(worker),
+        })
+    }
+
+    fn drain_samples(&self, count: usize) -> Vec<f32> {
+        let Ok(mut queue) = self.buffer.lock() else {
+            return Vec::new();
+        };
+        let available = queue.len().min(count);
+        queue.drain(..available).collect()
+    }
+}
+
+impl Drop for MicMixer {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        let _ = self.worker.take();
+    }
+}
+
 pub struct PulseAudioCapturer {
     source: CaptureSource,
     stream: Simple,
     byte_buffer: Vec<u8>,
+    mic_mixer: Option<MicMixer>,
     _isolation_guard: Option<AppIsolationGuard>,
 }
 
 impl PulseAudioCapturer {
-    pub fn new(source: CaptureSource) -> Result<Self> {
+    pub fn new(source: CaptureSource, with_mic: bool) -> Result<Self> {
         let (device_name, isolation_guard) = match &source {
             CaptureSource::System => (DEFAULT_SYSTEM_MONITOR.to_string(), None),
             CaptureSource::App(app_name) => {
@@ -90,10 +170,17 @@ impl PulseAudioCapturer {
             )
         })?;
 
+        let mic_mixer = if with_mic {
+            Some(MicMixer::start(spec, bytes_per_chunk)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             source,
             stream,
             byte_buffer: vec![0_u8; bytes_per_chunk],
+            mic_mixer,
             _isolation_guard: isolation_guard,
         })
     }
@@ -112,11 +199,19 @@ impl AudioCapturer for PulseAudioCapturer {
             .read(&mut self.byte_buffer)
             .map_err(|err| anyhow!("Error leyendo audio de PulseAudio/PipeWire: {err}"))?;
 
-        let samples: Vec<f32> = self
+        let primary_samples: Vec<f32> = self
             .byte_buffer
             .chunks_exact(4)
             .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
             .collect();
+
+        let samples = match &self.mic_mixer {
+            Some(mic) => {
+                let mic_samples = mic.drain_samples(primary_samples.len());
+                mix_pcm_samples(&primary_samples, &mic_samples)
+            }
+            None => primary_samples,
+        };
 
         Ok(Some(AudioChunk {
             sample_rate: CAPTURE_SAMPLE_RATE,
@@ -124,6 +219,17 @@ impl AudioCapturer for PulseAudioCapturer {
             samples,
         }))
     }
+}
+
+pub fn mix_pcm_samples(primary: &[f32], secondary: &[f32]) -> Vec<f32> {
+    primary
+        .iter()
+        .enumerate()
+        .map(|(idx, &sample)| {
+            let extra = secondary.get(idx).copied().unwrap_or(0.0);
+            (sample + extra).clamp(-1.0, 1.0)
+        })
+        .collect()
 }
 
 fn connect_pulse_context() -> Result<(Mainloop, PulseContext)> {
@@ -302,4 +408,21 @@ fn restore_pulse_routing(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixes_primary_and_mic_samples_with_clipping_protection() {
+        let primary = vec![0.4, 0.8, -0.7, 0.2];
+        let mic = vec![0.3, 0.6, -0.6];
+        let mixed = mix_pcm_samples(&primary, &mic);
+
+        assert!((mixed[0] - 0.7).abs() < 1e-6);
+        assert_eq!(mixed[1], 1.0);
+        assert_eq!(mixed[2], -1.0);
+        assert!((mixed[3] - 0.2).abs() < 1e-6);
+    }
 }

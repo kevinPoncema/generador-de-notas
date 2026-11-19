@@ -23,6 +23,8 @@ pub struct StartIngestorRequest {
     #[serde(default)]
     pub trim_silence: bool,
     #[serde(default)]
+    pub with_mic: bool,
+    #[serde(default)]
     pub live: bool,
     #[serde(default)]
     pub save_note: bool,
@@ -379,6 +381,9 @@ pub fn build_ingestor_args(config: &UiConfig, req: &StartIngestorRequest) -> Res
     if req.trim_silence {
         args.push("--trim-silence".to_string());
     }
+    if req.with_mic {
+        args.push("--with-mic".to_string());
+    }
     if req.live {
         args.push("--live".to_string());
     }
@@ -452,6 +457,7 @@ mod tests {
                 translate_to: None,
                 keep_audio: None,
                 trim_silence: true,
+                with_mic: true,
                 live: true,
                 save_note: true,
             },
@@ -460,6 +466,7 @@ mod tests {
         assert!(args.contains(&"app:chrome".to_string()));
         assert!(args.contains(&"Filosofia".to_string()));
         assert!(args.contains(&"--trim-silence".to_string()));
+        assert!(args.contains(&"--with-mic".to_string()));
         assert!(args.contains(&"--live".to_string()));
         assert!(args.contains(&"--save-note".to_string()));
         Ok(())
@@ -478,6 +485,7 @@ mod tests {
             translate_to: None,
             keep_audio: None,
             trim_silence: false,
+            with_mic: false,
             live: false,
             save_note: false,
         };
