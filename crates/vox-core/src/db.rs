@@ -4,7 +4,8 @@ use std::path::Path;
 use std::str::FromStr;
 
 use crate::domain::{
-    Job, JobStatus, JobType, Metric, NewJob, NewMetric, NewTranscript, Transcript,
+    DashboardStats, Job, JobStatus, JobSummary, JobType, Metric, NewJob, NewMetric, NewTranscript,
+    ProfileStat, ProviderStat, Transcript,
 };
 
 /// Configuración inicial y esquema relacional de SQLite para vox-pipe.
@@ -288,6 +289,172 @@ impl Database {
         Ok(affected)
     }
 
+    pub fn retry_job(&self, job_id: i64) -> Result<bool> {
+        let affected = self.conn.execute(
+            r#"
+            UPDATE jobs
+            SET status = 'PENDING',
+                attempts = 0,
+                error_log = NULL,
+                finished_at = NULL
+            WHERE id = ?1 AND status = 'FAILED'
+            "#,
+            params![job_id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn retry_all_failed_jobs(&self) -> Result<usize> {
+        let affected = self.conn.execute(
+            r#"
+            UPDATE jobs
+            SET status = 'PENDING',
+                attempts = 0,
+                error_log = NULL,
+                finished_at = NULL
+            WHERE status = 'FAILED'
+            "#,
+            [],
+        )?;
+        Ok(affected)
+    }
+
+    pub fn list_recent_jobs(&self, limit: usize) -> Result<Vec<JobSummary>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT
+                j.id,
+                j.transcript_id,
+                t.title,
+                t.profile,
+                t.context,
+                j.job_type,
+                j.status,
+                j.attempts,
+                j.error_log,
+                (SELECT m.provider FROM metrics m WHERE m.job_id = j.id ORDER BY m.id DESC LIMIT 1),
+                (SELECT m.output_path FROM metrics m WHERE m.job_id = j.id ORDER BY m.id DESC LIMIT 1),
+                j.created_at,
+                j.finished_at
+            FROM jobs j
+            INNER JOIN transcripts t ON t.id = j.transcript_id
+            ORDER BY j.id DESC
+            LIMIT ?1
+            "#,
+        )?;
+
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(JobSummary {
+                id: row.get(0)?,
+                transcript_id: row.get(1)?,
+                transcript_title: row.get(2)?,
+                profile: row.get(3)?,
+                context: row.get(4)?,
+                job_type: row.get(5)?,
+                status: row.get(6)?,
+                attempts: row.get(7)?,
+                error_log: row.get(8)?,
+                provider: row.get(9)?,
+                output_path: row.get(10)?,
+                created_at: row.get(11)?,
+                finished_at: row.get(12)?,
+            })
+        })?;
+
+        let mut items = Vec::new();
+        for item in rows {
+            items.push(item?);
+        }
+        Ok(items)
+    }
+
+    pub fn get_dashboard_stats(&self) -> Result<DashboardStats> {
+        let (total_transcripts, total_audio_duration_s): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(audio_duration_s), 0) FROM transcripts",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        let (jobs_pending, jobs_processing, jobs_done, jobs_failed): (i64, i64, i64, i64) =
+            self.conn.query_row(
+                r#"
+                SELECT
+                    COALESCE(SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'PROCESSING' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'DONE' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END), 0)
+                FROM jobs
+                "#,
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+
+        let (total_tokens_in, total_tokens_out, total_cost_usd): (i64, i64, f64) =
+            self.conn.query_row(
+                r#"
+                SELECT
+                    COALESCE(SUM(tokens_in), 0),
+                    COALESCE(SUM(tokens_out), 0),
+                    COALESCE(SUM(cost_usd), 0.0)
+                FROM metrics
+                "#,
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+
+        let mut provider_stmt = self.conn.prepare(
+            r#"
+            SELECT provider, COUNT(*), COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out), 0), COALESCE(SUM(cost_usd), 0.0)
+            FROM metrics
+            GROUP BY provider
+            ORDER BY COUNT(*) DESC, provider ASC
+            "#,
+        )?;
+        let by_provider = provider_stmt
+            .query_map([], |row| {
+                Ok(ProviderStat {
+                    provider: row.get(0)?,
+                    calls: row.get(1)?,
+                    tokens_in: row.get(2)?,
+                    tokens_out: row.get(3)?,
+                    cost_usd: row.get(4)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut profile_stmt = self.conn.prepare(
+            r#"
+            SELECT profile, COUNT(*), COALESCE(SUM(audio_duration_s), 0)
+            FROM transcripts
+            GROUP BY profile
+            ORDER BY COUNT(*) DESC, profile ASC
+            "#,
+        )?;
+        let by_profile = profile_stmt
+            .query_map([], |row| {
+                Ok(ProfileStat {
+                    profile: row.get(0)?,
+                    transcripts_count: row.get(1)?,
+                    total_audio_s: row.get(2)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        Ok(DashboardStats {
+            total_transcripts,
+            total_audio_duration_s,
+            jobs_pending,
+            jobs_processing,
+            jobs_done,
+            jobs_failed,
+            total_tokens_in,
+            total_tokens_out,
+            total_cost_usd,
+            by_provider,
+            by_profile,
+        })
+    }
+
     /// Inserta un registro de telemetría asociado a un job.
     pub fn insert_metric(&self, metric: &NewMetric) -> Result<i64> {
         self.conn.execute(
@@ -493,6 +660,74 @@ mod tests {
         let retried = db.claim_next_job()?.expect("Debe volver a reclamar tras requeue");
         assert_eq!(retried.attempts, 3);
         assert_eq!(retried.error_log.as_deref(), Some("HTTP 429 rate limit"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_dashboard_stats_recent_jobs_and_retry_failed() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        let t1 = db.insert_transcript(&NewTranscript {
+            title: "Clase Raft".to_string(),
+            context: Some("Sistemas".to_string()),
+            source_app: "chrome".to_string(),
+            profile: "clase".to_string(),
+            detected_lang: "es".to_string(),
+            raw_text: "[00:00:00] Raft".to_string(),
+            audio_duration_s: 300,
+        })?;
+        let t2 = db.insert_transcript(&NewTranscript {
+            title: "Daily".to_string(),
+            context: None,
+            source_app: "system".to_string(),
+            profile: "reunion".to_string(),
+            detected_lang: "es".to_string(),
+            raw_text: "[00:00:00] Daily".to_string(),
+            audio_duration_s: 120,
+        })?;
+
+        let j1 = db.enqueue_job(&NewJob {
+            transcript_id: t1,
+            job_type: JobType::SynthesizeMd,
+            target_lang: None,
+            input_text: "Raft".to_string(),
+        })?;
+        let j2 = db.enqueue_job(&NewJob {
+            transcript_id: t2,
+            job_type: JobType::SynthesizeMd,
+            target_lang: None,
+            input_text: "Daily".to_string(),
+        })?;
+
+        db.mark_job_done(j1)?;
+        db.insert_metric(&NewMetric {
+            job_id: j1,
+            provider: "openrouter:deepseek/deepseek-v3.2".to_string(),
+            tokens_in: 1200,
+            tokens_out: 450,
+            cost_usd: 0.0025,
+            output_path: Some("/vault/Clases/Sistemas/raft.md".to_string()),
+        })?;
+        db.mark_job_failed(j2, "Timeout")?;
+
+        let stats = db.get_dashboard_stats()?;
+        assert_eq!(stats.total_transcripts, 2);
+        assert_eq!(stats.total_audio_duration_s, 420);
+        assert_eq!(stats.jobs_done, 1);
+        assert_eq!(stats.jobs_failed, 1);
+        assert_eq!(stats.total_tokens_in, 1200);
+        assert_eq!(stats.total_tokens_out, 450);
+        assert_eq!(stats.by_provider.len(), 1);
+        assert_eq!(stats.by_profile.len(), 2);
+
+        let jobs = db.list_recent_jobs(10)?;
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[1].output_path.as_deref(), Some("/vault/Clases/Sistemas/raft.md"));
+
+        assert!(db.retry_job(j2)?);
+        assert!(!db.retry_job(j2)?);
+        let stats_after = db.get_dashboard_stats()?;
+        assert_eq!(stats_after.jobs_failed, 0);
+        assert_eq!(stats_after.jobs_pending, 1);
         Ok(())
     }
 }

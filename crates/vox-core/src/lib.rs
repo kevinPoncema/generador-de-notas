@@ -5,8 +5,8 @@ pub mod profile;
 
 pub use db::Database;
 pub use domain::{
-    AudioCapturer, AudioChunk, Job, JobStatus, JobType, Metric, NewJob, NewMetric, NewTranscript,
-    SynthesisRequest, SynthesisResult, Synthesizer, Transcriber, Transcript, TranscriptionResult,
-    Translator,
+    AudioCapturer, AudioChunk, DashboardStats, Job, JobStatus, JobSummary, JobType, Metric, NewJob,
+    NewMetric, NewTranscript, ProfileStat, ProviderStat, SynthesisRequest, SynthesisResult,
+    Synthesizer, Transcriber, Transcript, TranscriptionResult, Translator,
 };
 pub use profile::Profile;

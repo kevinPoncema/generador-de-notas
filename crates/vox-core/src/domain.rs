@@ -154,6 +154,54 @@ pub struct NewMetric {
     pub output_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProviderStat {
+    pub provider: String,
+    pub calls: i64,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileStat {
+    pub profile: String,
+    pub transcripts_count: i64,
+    pub total_audio_s: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DashboardStats {
+    pub total_transcripts: i64,
+    pub total_audio_duration_s: i64,
+    pub jobs_pending: i64,
+    pub jobs_processing: i64,
+    pub jobs_done: i64,
+    pub jobs_failed: i64,
+    pub total_tokens_in: i64,
+    pub total_tokens_out: i64,
+    pub total_cost_usd: f64,
+    pub by_provider: Vec<ProviderStat>,
+    pub by_profile: Vec<ProfileStat>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobSummary {
+    pub id: i64,
+    pub transcript_id: i64,
+    pub transcript_title: String,
+    pub profile: String,
+    pub context: Option<String>,
+    pub job_type: String,
+    pub status: String,
+    pub attempts: i64,
+    pub error_log: Option<String>,
+    pub provider: Option<String>,
+    pub output_path: Option<String>,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+}
+
 /// Fragmento de audio PCM en formato f32.
 #[derive(Debug, Clone)]
 pub struct AudioChunk {
