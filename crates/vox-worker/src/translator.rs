@@ -14,10 +14,6 @@ impl LocalTranslator {
             model_name: model_name.into(),
         }
     }
-
-    pub fn provider_name(&self) -> &str {
-        &self.model_name
-    }
 }
 
 #[async_trait]
