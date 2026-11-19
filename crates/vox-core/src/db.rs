@@ -18,6 +18,7 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS transcripts (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     title            TEXT NOT NULL DEFAULT '',
+    context          TEXT,
     source_app       TEXT NOT NULL,              -- "chrome", "zoom", "teams", "obs"
     profile          TEXT NOT NULL DEFAULT 'general', -- "clase", "reunion", "charla"
     detected_lang    TEXT NOT NULL DEFAULT 'es',
@@ -95,11 +96,11 @@ impl Database {
         self.conn
             .execute_batch(SCHEMA_SQL)
             .context("Error al inicializar el esquema SQLite de vox-pipe")?;
-        self.ensure_transcript_title_column()?;
+        self.ensure_transcript_columns()?;
         Ok(())
     }
 
-    fn ensure_transcript_title_column(&self) -> Result<()> {
+    fn ensure_transcript_columns(&self) -> Result<()> {
         let mut stmt = self.conn.prepare("PRAGMA table_info(transcripts)")?;
         let columns: Vec<String> = stmt
             .query_map([], |row| row.get::<_, String>(1))?
@@ -111,6 +112,12 @@ impl Database {
                 [],
             )?;
         }
+        if !columns.iter().any(|col| col == "context") {
+            self.conn.execute(
+                "ALTER TABLE transcripts ADD COLUMN context TEXT",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -118,11 +125,12 @@ impl Database {
     pub fn insert_transcript(&self, item: &NewTranscript) -> Result<i64> {
         self.conn.execute(
             r#"
-            INSERT INTO transcripts (title, source_app, profile, detected_lang, raw_text, audio_duration_s)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            INSERT INTO transcripts (title, context, source_app, profile, detected_lang, raw_text, audio_duration_s)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
             "#,
             params![
                 item.title,
+                item.context,
                 item.source_app,
                 item.profile,
                 item.detected_lang,
@@ -138,7 +146,7 @@ impl Database {
         self.conn
             .query_row(
                 r#"
-                SELECT id, title, source_app, profile, detected_lang, raw_text, audio_duration_s, created_at
+                SELECT id, title, context, source_app, profile, detected_lang, raw_text, audio_duration_s, created_at
                 FROM transcripts
                 WHERE id = ?1
                 "#,
@@ -152,7 +160,7 @@ impl Database {
     pub fn list_transcripts(&self, limit: usize) -> Result<Vec<Transcript>> {
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT id, title, source_app, profile, detected_lang, raw_text, audio_duration_s, created_at
+            SELECT id, title, context, source_app, profile, detected_lang, raw_text, audio_duration_s, created_at
             FROM transcripts
             ORDER BY id DESC
             LIMIT ?1
@@ -171,12 +179,13 @@ impl Database {
         Ok(Transcript {
             id: row.get(0)?,
             title: row.get(1)?,
-            source_app: row.get(2)?,
-            profile: row.get(3)?,
-            detected_lang: row.get(4)?,
-            raw_text: row.get(5)?,
-            audio_duration_s: row.get(6)?,
-            created_at: row.get(7)?,
+            context: row.get(2)?,
+            source_app: row.get(3)?,
+            profile: row.get(4)?,
+            detected_lang: row.get(5)?,
+            raw_text: row.get(6)?,
+            audio_duration_s: row.get(7)?,
+            created_at: row.get(8)?,
         })
     }
 
@@ -252,6 +261,31 @@ impl Database {
             params![job_id, error],
         )?;
         Ok(())
+    }
+
+    pub fn requeue_job_with_error(&self, job_id: i64, error: &str) -> Result<()> {
+        self.conn.execute(
+            r#"
+            UPDATE jobs
+            SET status = 'PENDING',
+                error_log = ?2
+            WHERE id = ?1
+            "#,
+            params![job_id, error],
+        )?;
+        Ok(())
+    }
+
+    pub fn recover_stuck_jobs(&self) -> Result<usize> {
+        let affected = self.conn.execute(
+            r#"
+            UPDATE jobs
+            SET status = 'PENDING'
+            WHERE status = 'PROCESSING'
+            "#,
+            [],
+        )?;
+        Ok(affected)
     }
 
     /// Inserta un registro de telemetría asociado a un job.
@@ -345,6 +379,7 @@ mod tests {
 
         let transcript_id = db.insert_transcript(&NewTranscript {
             title: "Clase sistemas distribuidos".to_string(),
+            context: Some("Sistemas Distribuidos".to_string()),
             source_app: "chrome".to_string(),
             profile: "clase".to_string(),
             detected_lang: "en".to_string(),
@@ -356,6 +391,7 @@ mod tests {
             .get_transcript(transcript_id)?
             .expect("La transcripción debería existir");
         assert_eq!(stored.title, "Clase sistemas distribuidos");
+        assert_eq!(stored.context.as_deref(), Some("Sistemas Distribuidos"));
         assert_eq!(stored.source_app, "chrome");
         assert_eq!(stored.profile, "clase");
 
@@ -421,7 +457,42 @@ mod tests {
 
         let stored = db.get_transcript(1)?.expect("Debe conservar fila previa");
         assert_eq!(stored.title, "");
+        assert_eq!(stored.context, None);
         assert_eq!(stored.raw_text, "[00:00:00] Dato previo");
+        Ok(())
+    }
+
+    #[test]
+    fn test_recover_stuck_and_requeue_jobs() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        let transcript_id = db.insert_transcript(&NewTranscript {
+            title: "Test".to_string(),
+            context: None,
+            source_app: "system".to_string(),
+            profile: "reunion".to_string(),
+            detected_lang: "es".to_string(),
+            raw_text: "[00:00:00] Hola".to_string(),
+            audio_duration_s: 10,
+        })?;
+        let job_id = db.enqueue_job(&NewJob {
+            transcript_id,
+            job_type: JobType::SynthesizeMd,
+            target_lang: None,
+            input_text: "[00:00:00] Hola".to_string(),
+        })?;
+
+        let claimed = db.claim_next_job()?.expect("Debe reclamar el job");
+        assert_eq!(claimed.id, job_id);
+        assert_eq!(claimed.attempts, 1);
+
+        assert_eq!(db.recover_stuck_jobs()?, 1);
+        let reclaimed = db.claim_next_job()?.expect("Debe volver a reclamar tras recovery");
+        assert_eq!(reclaimed.attempts, 2);
+
+        db.requeue_job_with_error(job_id, "HTTP 429 rate limit")?;
+        let retried = db.claim_next_job()?.expect("Debe volver a reclamar tras requeue");
+        assert_eq!(retried.attempts, 3);
+        assert_eq!(retried.error_log.as_deref(), Some("HTTP 429 rate limit"));
         Ok(())
     }
 }

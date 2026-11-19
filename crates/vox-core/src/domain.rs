@@ -11,6 +11,7 @@ use crate::profile::Profile;
 pub struct Transcript {
     pub id: i64,
     pub title: String,
+    pub context: Option<String>,
     pub source_app: String,
     pub profile: String,
     pub detected_lang: String,
@@ -23,6 +24,7 @@ pub struct Transcript {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewTranscript {
     pub title: String,
+    pub context: Option<String>,
     pub source_app: String,
     pub profile: String,
     pub detected_lang: String,

@@ -29,6 +29,32 @@ fn default_chunk_duration_secs() -> u64 {
     30
 }
 
+/// Reglas de granularidad de notas generadas por el worker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotesConfig {
+    #[serde(default = "default_allow_multiple")]
+    pub allow_multiple: bool,
+    #[serde(default = "default_max_notes")]
+    pub max_notes: usize,
+}
+
+impl Default for NotesConfig {
+    fn default() -> Self {
+        Self {
+            allow_multiple: default_allow_multiple(),
+            max_notes: default_max_notes(),
+        }
+    }
+}
+
+fn default_allow_multiple() -> bool {
+    true
+}
+
+fn default_max_notes() -> usize {
+    3
+}
+
 /// Reglas y prompt de síntesis definidos por contexto.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptConfig {
@@ -49,6 +75,8 @@ pub struct Profile {
     pub tags: Vec<String>,
     #[serde(default)]
     pub audio: AudioConfig,
+    #[serde(default)]
+    pub notes: NotesConfig,
     pub prompt: PromptConfig,
 }
 
