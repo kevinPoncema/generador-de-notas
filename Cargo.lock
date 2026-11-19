@@ -1963,6 +1963,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vox-rag"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+]
+
+[[package]]
 name = "vox-worker"
 version = "0.1.0"
 dependencies = [
@@ -1977,6 +1985,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vox-core",
+ "vox-rag",
 ]
 
 [[package]]

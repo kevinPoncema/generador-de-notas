@@ -29,11 +29,17 @@ El sistema está dividido en **dos binarios desacoplados** que se comunican úni
 │  claim_next_job() atómico (UPDATE ... RETURNING)                     │
 │       │                                                              │
 │       ├──► TRANSLATE     ──► LocalTranslator ──► encola SYNTHESIZE_MD│
-│       └──► SYNTHESIZE_MD ──► BM25 Obsidian ──► Gemini -> DeepSeek    │
-│                                                   │                  │
-│                                                   ▼                  │
-│                                      Escribe .md en Obsidian Vault   │
-│                                      + registra telemetría (metrics) │
+│       └──► SYNTHESIZE_MD ──► vox-rag (BM25 + catálogo + carpetas)    │
+│                                    │                                 │
+│                                    ▼                                 │
+│                       Prompt único ──► Gemini -> OpenRouter          │
+│                                    │                                 │
+│                                    ▼                                 │
+│                       Parser multi-nota (<<<VOX_NOTE_START>>>)       │
+│                                    │                                 │
+│                                    ▼                                 │
+│                       ObsidianNoteWriter (crear o append seguro)     │
+│                       + registra telemetría en `metrics`             │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -69,11 +75,20 @@ Diseñado alrededor de **`IngestionOrchestrator`** (`src/orchestrator.rs`), cuyo
 | `src/repository.rs` | `TranscriptRepository` / `SqliteTranscriptRepository`: abstrae la persistencia en SQLite. |
 | `src/main.rs` | Raíz de composición: parsea argumentos CLI, instancia implementaciones concretas y llama al orquestador. |
 
-### `crates/vox-worker/`
-- `src/main.rs`: Bucle de polling de SQLite y encadenamiento `TRANSLATE` → `SYNTHESIZE_MD`.
+### `crates/vox-rag/` (Servicio RAG independiente y ligero)
+Crate completamente desacoplado de LLMs y de `vox-worker` (solo depende de `anyhow` y `serde`):
+- Define el *trait* `RagService` y su implementación local `LocalVaultRag`.
+- Extrae carpetas existentes en el Vault, catálogo acotado de títulos (para enlaces `[[...]]` y detección de notas existentes) y Top-K extractos por BM25 sin frontmatter YAML.
+
+### `crates/vox-worker/` (Patrón Orquestador + SOLID)
+- `src/orchestrator.rs`: `WorkerOrchestrator` — coordina recuperación al inicio, reclamación de jobs, consulta al RAG con degradación segura, síntesis, parseo, escritura y reintentos.
+- `src/prompt.rs`: Construye un único `SynthesisPrompt` compartido entre todos los proveedores LLM, con reglas de granularidad (`[notes]` del perfil) y delimitadores `<<<VOX_NOTE_START>>>` / `<<<VOX_NOTE_END>>>`.
+- `src/llm_chain.rs`: Cadena `GeminiProvider -> OpenRouterProvider` con clasificación de errores reintentables (429 / 5xx / red) vs fatales (400 / 401 / sin keys).
+- `src/parser.rs`: Extrae 1..N notas con frontmatter YAML y aplica fallback seguro a 1 nota si el modelo omite delimitadores.
+- `src/obsidian.rs`: `ObsidianNoteWriter` — sanitiza rutas contra *path traversal*, aplica prioridad de carpeta (`context` del usuario > `folder` de la IA > `output_subdir`) y realiza **merge de frontmatter + append fechado** si el archivo ya existe.
+- `src/repository.rs`: *Trait* `WorkerRepository` sobre `vox_core::Database`.
 - `src/translator.rs`: Adaptador para traducción local (`LocalTranslator`).
-- `src/llm_chain.rs`: Cadena de síntesis `Gemini` (primario) → `DeepSeek` (fallback).
-- `src/obsidian.rs`: Búsqueda BM25 en memoria sobre notas `.md` previas + escritura de notas con frontmatter YAML.
+- `src/main.rs`: Raíz de composición y bucle asíncrono con Tokio.
 
 ---
 

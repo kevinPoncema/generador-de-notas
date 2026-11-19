@@ -8,6 +8,10 @@ tags = ["reunion", "trabajo", "minuta"]
 silence_threshold_rms = 0.012
 chunk_duration_secs = 30
 
+[notes]
+allow_multiple = false
+max_notes = 1
+
 [prompt]
 system = """
 Eres un asistente ejecutivo especializado en minutas de reuniones para Obsidian.

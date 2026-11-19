@@ -30,30 +30,24 @@ HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose run --rm builder cargo build 
 
 ---
 
-## 2. Cobertura actual de tests (33 tests)
+## 2. Cobertura actual de tests (58 tests)
 
-Gracias a la inyección de dependencias por *traits* (`AudioCapturer`, `Transcriber`, `SessionControl`, `ProgressReporter`, `TranscriptRepository`), el flujo completo se prueba sin depender de micrófonos, PulseAudio real ni archivos de modelos pesados:
+Gracias a la inyección de dependencias por *traits* (`AudioCapturer`, `Transcriber`, `SessionControl`, `ProgressReporter`, `TranscriptRepository`, `RagService`, `LlmSynthesizer`, `NoteWriter`, `WorkerRepository`), el flujo completo se prueba sin depender de micrófonos, PulseAudio real, modelos pesados ni llamadas HTTP reales:
 
-- **`vox-core` (4 tests)**:
-  - Esquema SQLite WAL, inserción de transcripciones, reclamación atómica con `UPDATE ... RETURNING`, cierre de jobs y métricas.
+- **`vox-core` (6 tests)**:
+  - Esquema SQLite WAL, inserción de transcripciones con `title` y `context`, reclamación atómica con `UPDATE ... RETURNING`, recuperación de jobs atascados, re-encolado con error, migración de tablas legacy y métricas.
   - Mezcla estéreo→mono, detección de silencio RMS y resampling 48 kHz → 16 kHz.
   - Carga y validación de `profiles/clase.toml`, `reunion.toml` y `charla.toml`.
-- **`vox-ingestor` (28 tests)**:
-  - **Happy paths**: captura → WAV → barra de progreso → transcripción → persistencia (`SYNTHESIZE_MD` y `TRANSLATE`), conservación con `--keep-audio` y transcripción desde archivo `.wav`.
-  - **Casos borde**:
-    - Descanso largo (120 bloques de silencio consecutivos) sin cortar la sesión, recortando silencios con margen natural cuando `--trim-silence` está activo.
-    - Pausa y reanudación manual (`p` / `r`) descartando únicamente el audio en pausa.
-    - Chunks vacíos (`None`) intermitentes sin detener la sesión.
-    - Audio de puro silencio (retorna `EmptyAudio`, no invoca a Whisper ni inserta en SQLite).
-    - Transcripción vacía/en blanco (retorna `NoSpeechDetected` sin encolar job).
-  - **Bad paths**:
-    - Fallo del capturador a mitad de sesión (aborta limpio y borra archivo temporal).
-    - Fallo de `whisper.cpp` (detiene la barra de progreso en error, limpia temporal y no ensucia SQLite).
-    - Fallo al persistir en SQLite.
-    - Archivo `.wav` inexistente y parseo de `--source` vacío o malformado (`app:`).
-  - **Componentes aislados**: parseo de comandos CLI (`control.rs`), curva monotónica y cierre seguro de `SimulatedProgressBar` (`progress.rs`), formato de timestamps `[HH:MM:SS]` (`whisper.rs`) y lectura/resampling de WAV (`audio_file.rs`).
-- **`vox-worker` (1 test)**:
-  - Ranking BM25 sobre notas Markdown de un Vault temporal.
+- **`vox-rag` (3 tests)**:
+  - Descubrimiento de carpetas existentes, catálogo de títulos, ranking BM25 sin frontmatter, límites (`top_k`, `max_catalog_titles`, `max_snippet_chars`) y vaults vacíos/inexistentes.
+- **`vox-ingestor` (33 tests)**:
+  - Happy paths, casos borde (descansos largos sin cortar sesión, pausa/reanudación, silencio puro, transcripción vacía), bad paths, resumen final y consulta `--show-transcript` / `--list-transcripts`.
+- **`vox-worker` (16 tests)**:
+  - **Parser**: múltiples notas delimitadas, enlaces cruzados, limpieza de bloques ` ```markdown `, fallback sin delimitadores y rechazo de respuestas vacías.
+  - **Prompt**: prompt único con contexto explícito del usuario vs inferencia por carpetas del Vault y catálogo RAG.
+  - **LLM Chain**: fallback Gemini → OpenRouter verificando exactamente el mismo prompt, clasificación de errores reintentables vs fatales y ausencia de API keys.
+  - **Obsidian**: creación de notas nuevas, **append seguro con merge de frontmatter** cuando la nota ya existe, prioridad de carpeta y protección contra *path traversal*.
+  - **Orquestador**: flujo completo multi-nota + append usando `vox-rag`, encadenamiento `TRANSLATE → SYNTHESIZE_MD`, degradación elegante si falla el RAG, reintentos automáticos hasta `max_attempts` y bad paths fatales (perfil inexistente, error de escritura, error 401).
 
 ---
 

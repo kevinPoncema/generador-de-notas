@@ -8,6 +8,10 @@ tags = ["charla", "conferencia", "ideas"]
 silence_threshold_rms = 0.01
 chunk_duration_secs = 45
 
+[notes]
+allow_multiple = true
+max_notes = 3
+
 [prompt]
 system = """
 Eres un curador de conocimiento técnico que resume charlas y conferencias para un Vault de Obsidian.

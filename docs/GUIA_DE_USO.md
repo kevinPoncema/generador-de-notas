@@ -9,7 +9,7 @@ Esta guía explica paso a paso cómo compilar y usar todo lo que está implement
 - **Docker** y **Docker Compose** (para compilar los binarios sin instalar compiladores en tu PC).
 - En Linux, servidor de audio **PipeWire** (con `pipewire-pulse`, activo por defecto en Ubuntu 24.04) o **PulseAudio** para capturar audio en vivo.
 - Un modelo de **Whisper** descargado (ver paso 3).
-- Una API Key de **Gemini** y/o **DeepSeek** (solo necesaria para `vox-worker`, no para transcribir con `vox-ingestor`).
+- Una API Key de **Gemini** y/o **OpenRouter** (solo necesaria para `vox-worker`, no para transcribir con `vox-ingestor`).
 
 ---
 
@@ -19,7 +19,10 @@ En la carpeta `vox-pipe/` ya existe un archivo `.env` (y su plantilla `.env.exam
 
 ```env
 GEMINI_API_KEY=tu_api_key_de_gemini
-DEEPSEEK_API_KEY=tu_api_key_de_deepseek
+GEMINI_MODEL=gemini-2.5-flash
+
+OPENROUTER_API_KEY=tu_api_key_de_openrouter
+OPENROUTER_MODEL=deepseek/deepseek-chat-v3-0324:free
 
 OBSIDIAN_VAULT_PATH=/ruta/a/tu/VaultDeObsidian
 VOX_DB_PATH=./data/vox_pipe.db
@@ -176,6 +179,7 @@ Si el audio está en inglés (u otro idioma) y quieres encolar primero un job de
 | `--source <fuente>` (alias `--app`) | `system` | `system` / `all` para todo el sistema, o `app:<nombre>` / `<nombre>` para aislar una app. |
 | `--profile <nombre>` | `clase` | Nombre del archivo TOML en `profiles/` (`clase`, `reunion`, `charla`). |
 | `--title <texto>` | *(automático)* | Título personalizado para guardar en SQLite; si se omite, se genera automáticamente del inicio del texto. |
+| `--context <texto>` | *(inferido por IA)* | Contexto/carpeta opcional (ej. asignatura `"Sistemas Distribuidos"` o `"Cliente Acme"`). Si se omite, `vox-worker` lo infiere usando las carpetas existentes en tu Vault. |
 | `--show-transcript <ID>` | *(ninguno)* | Muestra en consola los metadatos y el texto completo de la transcripción con ese ID en SQLite. |
 | `--list-transcripts` | `false` | Lista las transcripciones guardadas en SQLite con su ID, fecha, duración y título. |
 | `--list-limit <N>` | `20` | Número máximo de filas al usar `--list-transcripts`. |
@@ -193,9 +197,11 @@ Si el audio está en inglés (u otro idioma) y quieres encolar primero un job de
 
 ---
 
-## 6. Usar `vox-worker` (Generación de notas en Obsidian)
+## 6. Usar `vox-worker` (Generación asíncrona de notas en Obsidian)
 
-`vox-worker` lee los trabajos pendientes (`PENDING`) de SQLite, consulta notas previas de tu Vault con BM25 para sugerir enlaces `[[Nota]]`, llama a **Gemini** (con fallback automático a **DeepSeek**) y escribe el archivo `.md` final.
+`vox-worker` lee los trabajos pendientes (`PENDING`) de SQLite, consulta el servicio RAG independiente (`vox-rag`) para obtener carpetas existentes, catálogo de notas y extractos BM25, envía **el mismo prompt unificado** a **Gemini** (con fallback automático a **OpenRouter**), parsea las 1..N notas delimitadas y las escribe en Obsidian:
+- Si la nota **no existe**, la crea con su frontmatter YAML.
+- Si la nota **ya existe**, conserva el contenido anterior, fusiona etiquetas y `transcript_ids`, y **anexa al final** una nueva sección fechada (`## Actualización — YYYY-MM-DD`).
 
 ### Ejecutar en segundo plano (polling continuo)
 
@@ -203,7 +209,7 @@ Si el audio está en inglés (u otro idioma) y quieres encolar primero un job de
 ./target/release/vox-worker
 ```
 
-Detener con `Ctrl+C`.
+Detener con `Ctrl+C`. Al arrancar, `vox-worker` recupera automáticamente cualquier job que hubiera quedado atascado en `PROCESSING`.
 
 ### Procesar los trabajos pendientes y salir (`--once`)
 
@@ -222,6 +228,9 @@ Detener con `Ctrl+C`.
 | `--profiles-dir <dir>` | `$VOX_PROFILES_DIR` | Carpeta con los perfiles TOML. |
 | `--vault-path <dir>` | `$OBSIDIAN_VAULT_PATH` | Carpeta raíz de tu Vault de Obsidian. |
 | `--poll-interval-ms <ms>` | `1500` | Cada cuántos milisegundos revisa la cola cuando está vacía. |
+| `--max-attempts <N>` | `3` | Número máximo de reintentos ante errores temporales (HTTP 429 / 5xx / red). |
+| `--rag-top-k <N>` | `3` | Cantidad máxima de extractos BM25 inyectados en el prompt. |
+| `--rag-max-catalog <N>` | `50` | Cantidad máxima de títulos del catálogo del Vault enviados al prompt. |
 | `--once` | `false` | Procesa la cola actual y termina al vaciarla. |
 
 ---
@@ -264,6 +273,6 @@ Luego úsalo directamente con `--profile entrevista`.
 - **"No se encontró el modelo de Whisper"**:  
   Ejecuta `./scripts/download-whisper-model.sh base` o apunta `--model-path` al archivo `.bin` que descargaste.
 - **"No hay API keys válidas configuradas" en `vox-worker`**:  
-  Verifica que `GEMINI_API_KEY` o `DEEPSEEK_API_KEY` en `.env` tengan una clave real (no el texto de ejemplo).
+  Verifica que `GEMINI_API_KEY` o `OPENROUTER_API_KEY` en `.env` tengan una clave real (no el texto de ejemplo).
 - **Errores de permisos en `target/` tras compilar con Docker**:  
   Pasa siempre `HOST_UID=$(id -u) HOST_GID=$(id -g)` delante de `docker compose run`.

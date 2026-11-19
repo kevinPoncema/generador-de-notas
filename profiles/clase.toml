@@ -8,6 +8,10 @@ tags = ["clase", "estudio", "apuntes"]
 silence_threshold_rms = 0.01
 chunk_duration_secs = 30
 
+[notes]
+allow_multiple = true
+max_notes = 4
+
 [prompt]
 system = """
 Eres un asistente académico experto en tomar notas claras y estructuradas para Obsidian.
