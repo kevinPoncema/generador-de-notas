@@ -7,6 +7,13 @@ use vox_core::domain::SynthesisResult;
 
 use crate::prompt::SynthesisPrompt;
 
+const DEFAULT_GEMINI_MODELS: &[&str] = &[
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+];
+const DEFAULT_OPENROUTER_MODELS: &[&str] = &["deepseek/deepseek-v3.2"];
+
 #[derive(Debug, Clone)]
 pub enum LlmError {
     Retryable(String),
@@ -39,14 +46,17 @@ pub struct GeminiProvider {
     client: Client,
     api_key: String,
     model: String,
+    label: String,
 }
 
 impl GeminiProvider {
     pub fn new(client: Client, api_key: String, model: String) -> Self {
+        let label = format!("gemini:{model}");
         Self {
             client,
             api_key,
             model,
+            label,
         }
     }
 }
@@ -54,7 +64,7 @@ impl GeminiProvider {
 #[async_trait]
 impl LlmProvider for GeminiProvider {
     fn name(&self) -> &str {
-        "gemini"
+        &self.label
     }
 
     async fn generate(&self, prompt: &SynthesisPrompt) -> Result<SynthesisResult, LlmError> {
@@ -84,7 +94,7 @@ impl LlmProvider for GeminiProvider {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            return Err(classify_http_error("Gemini", status, &body));
+            return Err(classify_http_error(&self.label, status, &body));
         }
 
         let json_body: serde_json::Value = response
@@ -95,7 +105,7 @@ impl LlmProvider for GeminiProvider {
         let markdown = json_body["candidates"][0]["content"]["parts"][0]["text"]
             .as_str()
             .ok_or_else(|| {
-                LlmError::Fatal("Respuesta de Gemini sin contenido de texto".to_string())
+                LlmError::Fatal(format!("Respuesta de {} sin contenido de texto", self.label))
             })?
             .to_string();
 
@@ -107,7 +117,7 @@ impl LlmProvider for GeminiProvider {
             .unwrap_or(0);
 
         Ok(SynthesisResult {
-            provider: format!("gemini:{}", self.model),
+            provider: self.label.clone(),
             markdown,
             tokens_in,
             tokens_out,
@@ -120,14 +130,17 @@ pub struct OpenRouterProvider {
     client: Client,
     api_key: String,
     model: String,
+    label: String,
 }
 
 impl OpenRouterProvider {
     pub fn new(client: Client, api_key: String, model: String) -> Self {
+        let label = format!("openrouter:{model}");
         Self {
             client,
             api_key,
             model,
+            label,
         }
     }
 }
@@ -135,7 +148,7 @@ impl OpenRouterProvider {
 #[async_trait]
 impl LlmProvider for OpenRouterProvider {
     fn name(&self) -> &str {
-        "openrouter"
+        &self.label
     }
 
     async fn generate(&self, prompt: &SynthesisPrompt) -> Result<SynthesisResult, LlmError> {
@@ -163,7 +176,7 @@ impl LlmProvider for OpenRouterProvider {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            return Err(classify_http_error("OpenRouter", status, &body));
+            return Err(classify_http_error(&self.label, status, &body));
         }
 
         let json_body: serde_json::Value = response
@@ -174,7 +187,7 @@ impl LlmProvider for OpenRouterProvider {
         let markdown = json_body["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| {
-                LlmError::Fatal("Respuesta de OpenRouter sin contenido de texto".to_string())
+                LlmError::Fatal(format!("Respuesta de {} sin contenido de texto", self.label))
             })?
             .to_string();
 
@@ -183,7 +196,7 @@ impl LlmProvider for OpenRouterProvider {
         let cost_usd = json_body["usage"]["cost"].as_f64().unwrap_or(0.0);
 
         Ok(SynthesisResult {
-            provider: format!("openrouter:{}", self.model),
+            provider: self.label.clone(),
             markdown,
             tokens_in,
             tokens_out,
@@ -212,19 +225,25 @@ impl LlmChain {
         let mut providers: Vec<Box<dyn LlmProvider>> = Vec::new();
 
         if let Some(key) = read_valid_env_key("GEMINI_API_KEY", "your_gemini_api_key") {
-            let model = std::env::var("GEMINI_MODEL")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| "gemini-2.5-flash".to_string());
-            providers.push(Box::new(GeminiProvider::new(client.clone(), key, model)));
+            let raw_models = read_first_env(&["GEMINI_MODELS", "GEMINI_MODEL"]);
+            for model in parse_model_list(raw_models.as_deref(), DEFAULT_GEMINI_MODELS) {
+                providers.push(Box::new(GeminiProvider::new(
+                    client.clone(),
+                    key.clone(),
+                    model,
+                )));
+            }
         }
 
         if let Some(key) = read_valid_env_key("OPENROUTER_API_KEY", "your_openrouter_api_key") {
-            let model = std::env::var("OPENROUTER_MODEL")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| "deepseek/deepseek-chat-v3-0324:free".to_string());
-            providers.push(Box::new(OpenRouterProvider::new(client, key, model)));
+            let raw_models = read_first_env(&["OPENROUTER_MODELS", "OPENROUTER_MODEL"]);
+            for model in parse_model_list(raw_models.as_deref(), DEFAULT_OPENROUTER_MODELS) {
+                providers.push(Box::new(OpenRouterProvider::new(
+                    client.clone(),
+                    key.clone(),
+                    model,
+                )));
+            }
         }
 
         Self { providers }
@@ -255,7 +274,7 @@ impl LlmSynthesizer for LlmChain {
                     warn!(
                         provider = provider.name(),
                         error = %err,
-                        "Fallo en proveedor LLM; intentando siguiente en cadena"
+                        "Fallo en proveedor LLM; degradando al siguiente modelo en cadena"
                     );
                     errors.push(format!("{}: {}", provider.name(), err));
                 }
@@ -269,6 +288,30 @@ impl LlmSynthesizer for LlmChain {
             Err(LlmError::Fatal(summary))
         }
     }
+}
+
+pub fn parse_model_list(raw: Option<&str>, defaults: &[&str]) -> Vec<String> {
+    let mut parsed = Vec::new();
+    if let Some(text) = raw {
+        for item in text.split(',') {
+            let model = item.trim();
+            if !model.is_empty() && !parsed.iter().any(|existing| existing == model) {
+                parsed.push(model.to_string());
+            }
+        }
+    }
+
+    if parsed.is_empty() {
+        defaults.iter().map(|s| (*s).to_string()).collect()
+    } else {
+        parsed
+    }
+}
+
+fn read_first_env(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
 }
 
 fn read_valid_env_key(var_name: &str, placeholder: &str) -> Option<String> {
@@ -302,7 +345,10 @@ mod tests {
     }
 
     impl StubProvider {
-        fn ok(name: &'static str, markdown: &str) -> (Box<dyn LlmProvider>, Arc<Mutex<Vec<SynthesisPrompt>>>) {
+        fn ok(
+            name: &'static str,
+            markdown: &str,
+        ) -> (Box<dyn LlmProvider>, Arc<Mutex<Vec<SynthesisPrompt>>>) {
             let captured = Arc::new(Mutex::new(Vec::new()));
             let provider = Self {
                 name,
@@ -318,7 +364,10 @@ mod tests {
             (Box::new(provider), captured)
         }
 
-        fn err(name: &'static str, err: LlmError) -> (Box<dyn LlmProvider>, Arc<Mutex<Vec<SynthesisPrompt>>>) {
+        fn err(
+            name: &'static str,
+            err: LlmError,
+        ) -> (Box<dyn LlmProvider>, Arc<Mutex<Vec<SynthesisPrompt>>>) {
             let captured = Arc::new(Mutex::new(Vec::new()));
             let provider = Self {
                 name,
@@ -348,18 +397,83 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn falls_back_from_gemini_to_openrouter_with_identical_prompt() {
-        let (gemini, gemini_prompts) =
-            StubProvider::err("gemini", LlmError::Retryable("429 quota".to_string()));
-        let (openrouter, or_prompts) = StubProvider::ok("openrouter", "# Nota generada");
+    #[test]
+    fn parses_comma_separated_model_lists_trimming_spaces_and_deduplicating() {
+        let models = parse_model_list(
+            Some(" gemini-3.8-flash , gemini-3.6-flash, gemini-3.5-flash-lite , gemini-3.6-flash "),
+            DEFAULT_GEMINI_MODELS,
+        );
+        assert_eq!(
+            models,
+            vec![
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+                "gemini-3.5-flash-lite"
+            ]
+        );
+    }
 
-        let chain = LlmChain::new(vec![gemini, openrouter]);
+    #[test]
+    fn falls_back_to_default_model_list_when_env_is_missing_or_empty() {
+        assert_eq!(
+            parse_model_list(None, DEFAULT_GEMINI_MODELS),
+            vec![
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+                "gemini-3.5-flash-lite"
+            ]
+        );
+        assert_eq!(
+            parse_model_list(Some(" ,  , "), DEFAULT_GEMINI_MODELS),
+            vec![
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+                "gemini-3.5-flash-lite"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn degrades_progressively_across_gemini_models_without_calling_openrouter() {
+        let (g1, g1_prompts) =
+            StubProvider::err("gemini:gemini-3.8-flash", LlmError::Retryable("503".to_string()));
+        let (g2, g2_prompts) =
+            StubProvider::err("gemini:gemini-3.6-flash", LlmError::Retryable("429".to_string()));
+        let (g3, g3_prompts) = StubProvider::ok("gemini:gemini-3.5-flash-lite", "# Nota Gemini");
+        let (or, or_prompts) = StubProvider::ok("openrouter:deepseek/deepseek-v3.2", "# Nota OR");
+
+        let chain = LlmChain::new(vec![g1, g2, g3, or]);
         let prompt = sample_prompt();
         let result = chain.synthesize(&prompt).await.unwrap();
 
-        assert_eq!(result.provider, "openrouter");
-        assert_eq!(gemini_prompts.lock().unwrap()[0], prompt);
+        assert_eq!(result.provider, "gemini:gemini-3.5-flash-lite");
+        assert_eq!(g1_prompts.lock().unwrap().len(), 1);
+        assert_eq!(g2_prompts.lock().unwrap().len(), 1);
+        assert_eq!(g3_prompts.lock().unwrap()[0], prompt);
+        assert!(or_prompts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_openrouter_after_all_gemini_models_fail_with_identical_prompt() {
+        let (g1, g1_prompts) =
+            StubProvider::err("gemini:gemini-3.8-flash", LlmError::Retryable("503".to_string()));
+        let (g2, g2_prompts) =
+            StubProvider::err("gemini:gemini-3.6-flash", LlmError::Retryable("503".to_string()));
+        let (g3, g3_prompts) = StubProvider::err(
+            "gemini:gemini-3.5-flash-lite",
+            LlmError::Retryable("429".to_string()),
+        );
+        let (openrouter, or_prompts) =
+            StubProvider::ok("openrouter:deepseek/deepseek-v3.2", "# Nota generada");
+
+        let chain = LlmChain::new(vec![g1, g2, g3, openrouter]);
+        let prompt = sample_prompt();
+        let result = chain.synthesize(&prompt).await.unwrap();
+
+        assert_eq!(result.provider, "openrouter:deepseek/deepseek-v3.2");
+        assert_eq!(g1_prompts.lock().unwrap()[0], prompt);
+        assert_eq!(g2_prompts.lock().unwrap()[0], prompt);
+        assert_eq!(g3_prompts.lock().unwrap()[0], prompt);
         assert_eq!(or_prompts.lock().unwrap()[0], prompt);
     }
 
