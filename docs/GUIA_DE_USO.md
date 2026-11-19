@@ -54,8 +54,8 @@ HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose run --rm builder cargo build 
 ```
 
 Los ejecutables quedarán listos en tu máquina:
-- Desarrollo: `./target/debug/vox-ingestor` y `./target/debug/vox-worker`
-- Release (recomendado para uso real): `./target/release/vox-ingestor` y `./target/release/vox-worker`
+- Desarrollo: `./target/debug/vox-ingestor`, `./target/debug/vox-worker` y `./target/debug/vox-ui`
+- Release (recomendado para uso real): `./target/release/vox-ingestor`, `./target/release/vox-worker` y `./target/release/vox-ui`
 
 ---
 
@@ -264,7 +264,27 @@ Detener con `Ctrl+C`. Al arrancar, `vox-worker` recupera automáticamente cualqu
 
 ---
 
-## 7. Personalizar o crear perfiles (`profiles/*.toml`)
+## 7. Usar `vox-ui` (Mini Web UI local unificada + Estadísticas)
+
+`vox-ui` levanta una interfaz web local ultraligera embebida en un solo binario Rust (sin Node.js) que controla por debajo los binarios `vox-ingestor` y `vox-worker` y consulta SQLite en tiempo real.
+
+```bash
+# Iniciar la mini UI en http://127.0.0.1:7878
+./target/debug/vox-ui
+
+# O iniciarla encendiendo vox-worker automáticamente en segundo plano
+./target/debug/vox-ui --auto-start-worker
+```
+
+Desde `http://127.0.0.1:7878` puedes:
+- Ver **estadísticas**: total de grabaciones, tiempo total grabado, jobs completados/pendientes/fallidos, tokens procesados, costo acumulado USD y desglose visual por proveedor LLM y por perfil.
+- Iniciar, pausar y detener grabaciones (`--source system` o `app:<nombre>`, `--trim-silence`, `--live`, `--save-note`, `--context`, `--title`) viendo la consola/subtítulos en vivo.
+- Encender/detener `vox-worker`, procesar la cola al instante (`--once`) y **reintentar jobs fallidos** con un clic.
+- Explorar el historial de transcripciones y leer el texto completo en un visor con botón de copiar.
+
+---
+
+## 8. Personalizar o crear perfiles (`profiles/*.toml`)
 
 Puedes editar [clase.toml](../profiles/clase.toml), [reunion.toml](../profiles/reunion.toml), [charla.toml](../profiles/charla.toml) o crear uno nuevo (ej. `profiles/entrevista.toml`) sin recompilar el proyecto:
 

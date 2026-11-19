@@ -20,7 +20,8 @@
 | `vox-ingestor` — Flujo B (Diferido) + Orquestador | Listo | Graba solo al terminar por orden del usuario (`q`/`Ctrl+C`), pausa manual (`p`), `--context`, `--trim-silence`, `--keep-audio`, barra de progreso y consulta por consola. |
 | `vox-ingestor` — Captura Linux (PipeWire / PulseAudio) | Listo | Soporta `--source system` (todo el sistema) y `--source app:<nombre>` (aislamiento con `null-sink` + restauración automática). |
 | `vox-ingestor` — Motor `whisper.cpp` + lector `.wav` | Listo | Transcripción local en CPU con autodetección de idioma y timestamps `[HH:MM:SS]`. |
-| `vox-worker` — Orquestador + Gemini/OpenRouter + Obsidian | Listo | Mismo prompt para Gemini y OpenRouter (fallback), salida multi-nota con delimitadores `<<<VOX_NOTE_START>>>`, enlaces entre notas, append seguro si la nota existe y reintentos automáticos. |
+| `vox-worker` — Orquestador + Gemini/OpenRouter + Obsidian | Listo | Mismo prompt para Gemini (degradación progresiva) y OpenRouter (fallback), salida multi-nota con delimitadores `<<<VOX_NOTE_START>>>`, enlaces entre notas, append seguro si la nota existe y reintentos automáticos. |
+| `vox-ui` — Mini Web UI local unificada + Estadísticas | Listo | Servidor web ligero embebido (`http://127.0.0.1:7878`) que controla `vox-ingestor` y `vox-worker`, muestra consolas en vivo, cola de jobs, visor de transcripciones y KPIs/gráficos por proveedor y perfil. |
 | `vox-ingestor` — Captura Windows (WASAPI) | Pendiente | Stub preparado en `crates/vox-ingestor/src/windows_wasapi.rs`. |
 | `vox-worker` — Traductor local real (NLLB/ONNX) | Pendiente | Adaptador desacoplado en `crates/vox-worker/src/translator.rs` (actualmente simulado). |
 | `vox-ingestor` — Modo `--live` (tiempo real + `--save-note`) | Listo | Transcribe por frases en consola sin tocar SQLite por defecto; con `--save-note` une todos los trozos y timestamps sin reprocesar audio. |
