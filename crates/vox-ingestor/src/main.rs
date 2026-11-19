@@ -1,5 +1,6 @@
 mod audio_file;
 mod control;
+mod live;
 mod orchestrator;
 mod presenter;
 mod progress;
@@ -19,16 +20,17 @@ use clap::Parser;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
-use tracing::warn;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use vox_core::domain::{AudioCapturer, AudioChunk, NewTranscript, TranscriptionResult};
 use vox_core::{Database, Profile};
 
 use crate::control::CliSessionController;
+use crate::live::{ConsoleLiveOutput, LiveConfig, LiveOrchestrator, LiveOutcome};
 use crate::orchestrator::{IngestionConfig, IngestionOrchestrator, IngestionOutcome};
 use crate::presenter::{
-    derive_title, format_completion_summary, format_transcript_list, format_transcript_view,
-    CompletionSummaryInput,
+    derive_title, format_completion_summary, format_duration_hms, format_transcript_list,
+    format_transcript_view, CompletionSummaryInput,
 };
 use crate::progress::SimulatedProgressBar;
 use crate::recorder::{RecordingStats, SilenceTrimConfig};
@@ -59,6 +61,12 @@ struct Cli {
 
     #[arg(long, default_value_t = false)]
     trim_silence: bool,
+
+    #[arg(long, default_value_t = false)]
+    live: bool,
+
+    #[arg(long, alias = "generate-note", default_value_t = false)]
+    save_note: bool,
 
     #[arg(long, default_value_t = 1500)]
     silence_margin_ms: u64,
@@ -143,6 +151,23 @@ async fn main() -> Result<()> {
         );
     }
 
+    if cli.live {
+        let live_config = build_live_config(&cli, &source, &profile);
+        let transcriber = build_transcriber(&cli)?;
+        let capturer = build_platform_capturer(source)?;
+        let controller = CliSessionController::spawn();
+        let mut orchestrator = LiveOrchestrator::new(
+            capturer,
+            transcriber,
+            controller,
+            ConsoleLiveOutput,
+            repository,
+        );
+        let outcome = orchestrator.run(&live_config).await?;
+        report_live_outcome(outcome);
+        return Ok(());
+    }
+
     let config = build_ingestion_config(&cli, &source, &profile);
     let transcriber = build_transcriber(&cli)?;
 
@@ -182,6 +207,22 @@ fn render_transcript_by_id(query: &dyn TranscriptQuery, transcript_id: i64) -> R
 fn render_recent_transcripts(query: &dyn TranscriptQuery, limit: usize) -> Result<String> {
     let items = query.list_transcripts(limit)?;
     Ok(format_transcript_list(&items))
+}
+
+fn build_live_config(cli: &Cli, source: &CaptureSource, profile: &Profile) -> LiveConfig {
+    LiveConfig {
+        title: cli.title.clone(),
+        context: cli.context.clone(),
+        source: source.clone(),
+        profile_name: profile.name.clone(),
+        translate_to: cli.translate_to.clone(),
+        save_note: cli.save_note,
+        silence_rms_threshold: profile.audio.silence_threshold_rms,
+        pause_flush_ms: 800,
+        min_speech_ms: 500,
+        max_segment_ms: 12_000,
+        idle_poll_interval: Duration::from_millis(25),
+    }
 }
 
 fn build_ingestion_config(
@@ -270,6 +311,53 @@ fn run_dry_run(
     });
     println!("\n{summary}\n");
     Ok(())
+}
+
+fn report_live_outcome(outcome: LiveOutcome) {
+    match outcome {
+        LiveOutcome::LiveOnly {
+            total_duration_s,
+            transcribed_segments,
+            detected_lang,
+        } => {
+            info!(
+                duration = %format_duration_hms(total_duration_s),
+                segments = transcribed_segments,
+                lang = ?detected_lang,
+                "Sesión en tiempo real finalizada (sin guardar nota; usa --save-note para generar nota)"
+            );
+        }
+        LiveOutcome::EmptyLive { total_duration_s } => {
+            warn!(
+                duration = %format_duration_hms(total_duration_s),
+                "Sesión en tiempo real sin voz detectable; no se guardó ninguna nota"
+            );
+        }
+        LiveOutcome::Saved {
+            title,
+            context,
+            profile_name,
+            source_app,
+            transcription,
+            transcript_id,
+            job_id,
+            job_type,
+        } => {
+            let summary = format_completion_summary(&CompletionSummaryInput {
+                transcript_id,
+                job_id,
+                job_type,
+                title: &title,
+                context: context.as_deref(),
+                profile_name: &profile_name,
+                source_app: &source_app,
+                stats: RecordingStats::default(),
+                transcription: &transcription,
+                kept_audio_path: None,
+            });
+            println!("\n{summary}\n");
+        }
+    }
 }
 
 fn report_outcome(outcome: IngestionOutcome) {
