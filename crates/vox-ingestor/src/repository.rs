@@ -81,6 +81,7 @@ mod tests {
         let result = repo.save_and_enqueue(
             &NewTranscript {
                 title: "Reunión semanal".to_string(),
+                context: Some("Cliente Acme".to_string()),
                 source_app: "system".to_string(),
                 profile: "reunion".to_string(),
                 detected_lang: "es".to_string(),
@@ -95,6 +96,7 @@ mod tests {
             .find_transcript(result.transcript_id)?
             .expect("Debe existir la transcripción");
         assert_eq!(found.title, "Reunión semanal");
+        assert_eq!(found.context.as_deref(), Some("Cliente Acme"));
         assert_eq!(repo.list_transcripts(10)?.len(), 1);
         Ok(())
     }
@@ -107,6 +109,7 @@ mod tests {
         let result = repo.save_and_enqueue(
             &NewTranscript {
                 title: "Distributed Systems".to_string(),
+                context: None,
                 source_app: "chrome".to_string(),
                 profile: "clase".to_string(),
                 detected_lang: "en".to_string(),

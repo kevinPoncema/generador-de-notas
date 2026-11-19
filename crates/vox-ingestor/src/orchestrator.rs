@@ -16,6 +16,7 @@ use crate::source::CaptureSource;
 #[derive(Debug, Clone)]
 pub struct IngestionConfig {
     pub title: Option<String>,
+    pub context: Option<String>,
     pub source: CaptureSource,
     pub profile_name: String,
     pub translate_to: Option<String>,
@@ -35,6 +36,7 @@ pub enum IngestionOutcome {
     },
     Completed {
         title: String,
+        context: Option<String>,
         profile_name: String,
         source_app: String,
         stats: RecordingStats,
@@ -101,10 +103,12 @@ where
             });
         }
 
-        let (title, persisted) = self.persist_transcription(config, &transcription)?;
+        let (title, normalized_context, persisted) =
+            self.persist_transcription(config, &transcription)?;
 
         Ok(IngestionOutcome::Completed {
             title,
+            context: normalized_context,
             profile_name: config.profile_name.clone(),
             source_app: config.source.label(),
             stats: recording.stats,
@@ -144,10 +148,12 @@ where
             });
         }
 
-        let (title, persisted) = self.persist_transcription(config, &transcription)?;
+        let (title, normalized_context, persisted) =
+            self.persist_transcription(config, &transcription)?;
 
         Ok(IngestionOutcome::Completed {
             title,
+            context: normalized_context,
             profile_name: config.profile_name.clone(),
             source_app: config.source.label(),
             stats,
@@ -259,7 +265,7 @@ where
         &self,
         config: &IngestionConfig,
         transcription: &TranscriptionResult,
-    ) -> Result<(String, PersistedIngestion)> {
+    ) -> Result<(String, Option<String>, PersistedIngestion)> {
         let source_app = config.source.label();
         let title = derive_title(
             config.title.as_deref(),
@@ -267,8 +273,16 @@ where
             &source_app,
             &transcription.text,
         );
+        let normalized_context = config
+            .context
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string);
+
         let new_transcript = NewTranscript {
             title: title.clone(),
+            context: normalized_context.clone(),
             source_app,
             profile: config.profile_name.clone(),
             detected_lang: transcription.detected_lang.clone(),
@@ -279,7 +293,7 @@ where
         let persisted = self
             .repository
             .save_and_enqueue(&new_transcript, config.translate_to.as_deref())?;
-        Ok((title, persisted))
+        Ok((title, normalized_context, persisted))
     }
 
     fn cleanup_audio_if_temporary(&self, wav_path: &Path, keep_audio: bool) {
@@ -480,6 +494,7 @@ mod tests {
     fn base_config(trim_silence: bool) -> IngestionConfig {
         IngestionConfig {
             title: None,
+            context: None,
             source: CaptureSource::System,
             profile_name: "reunion".to_string(),
             translate_to: None,

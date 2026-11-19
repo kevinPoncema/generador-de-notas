@@ -52,6 +52,9 @@ struct Cli {
     title: Option<String>,
 
     #[arg(long)]
+    context: Option<String>,
+
+    #[arg(long)]
     translate_to: Option<String>,
 
     #[arg(long, default_value_t = false)]
@@ -135,6 +138,7 @@ async fn main() -> Result<()> {
             &source,
             &profile,
             cli.title.as_deref(),
+            cli.context.as_deref(),
             cli.translate_to.as_deref(),
         );
     }
@@ -187,6 +191,7 @@ fn build_ingestion_config(
 ) -> IngestionConfig {
     IngestionConfig {
         title: cli.title.clone(),
+        context: cli.context.clone(),
         source: source.clone(),
         profile_name: profile.name.clone(),
         translate_to: cli.translate_to.clone(),
@@ -219,6 +224,7 @@ fn run_dry_run(
     source: &CaptureSource,
     profile: &Profile,
     explicit_title: Option<&str>,
+    explicit_context: Option<&str>,
     translate_to: Option<&str>,
 ) -> Result<()> {
     let sample_text = format!(
@@ -227,10 +233,15 @@ fn run_dry_run(
     );
     let source_app = source.label();
     let title = derive_title(explicit_title, &profile.name, &source_app, &sample_text);
+    let context = explicit_context
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string);
 
     let persisted = repository.save_and_enqueue(
         &NewTranscript {
             title: title.clone(),
+            context: context.clone(),
             source_app: source_app.clone(),
             profile: profile.name.clone(),
             detected_lang: profile.default_language.clone(),
@@ -250,6 +261,7 @@ fn run_dry_run(
         job_id: persisted.job_id,
         job_type: persisted.job_type,
         title: &title,
+        context: context.as_deref(),
         profile_name: &profile.name,
         source_app: &source_app,
         stats: RecordingStats::default(),
@@ -281,6 +293,7 @@ fn report_outcome(outcome: IngestionOutcome) {
         }
         IngestionOutcome::Completed {
             title,
+            context,
             profile_name,
             source_app,
             stats,
@@ -295,6 +308,7 @@ fn report_outcome(outcome: IngestionOutcome) {
                 job_id,
                 job_type,
                 title: &title,
+                context: context.as_deref(),
                 profile_name: &profile_name,
                 source_app: &source_app,
                 stats,
@@ -335,6 +349,7 @@ mod tests {
         let persisted = repo.save_and_enqueue(
             &NewTranscript {
                 title: "Clase Rust".to_string(),
+                context: Some("Programación Sistemas".to_string()),
                 source_app: "chrome".to_string(),
                 profile: "clase".to_string(),
                 detected_lang: "es".to_string(),

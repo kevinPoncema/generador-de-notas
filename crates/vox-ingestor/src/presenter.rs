@@ -9,6 +9,7 @@ pub struct CompletionSummaryInput<'a> {
     pub job_id: i64,
     pub job_type: JobType,
     pub title: &'a str,
+    pub context: Option<&'a str>,
     pub profile_name: &'a str,
     pub source_app: &'a str,
     pub stats: RecordingStats,
@@ -69,12 +70,20 @@ pub fn format_completion_summary(input: &CompletionSummaryInput<'_>) -> String {
         format!("Título           : {}", input.title),
         format!("Perfil           : {}", input.profile_name),
         format!("Fuente           : {}", input.source_app),
-        format!("Idioma detectado : {}", input.transcription.detected_lang),
-        format!(
-            "Duración         : {} ({} s)",
-            duration_hms, input.transcription.audio_duration_s
-        ),
     ];
+
+    if let Some(ctx) = input.context {
+        lines.push(format!("Contexto         : {ctx}"));
+    }
+
+    lines.push(format!(
+        "Idioma detectado : {}",
+        input.transcription.detected_lang
+    ));
+    lines.push(format!(
+        "Duración         : {} ({} s)",
+        duration_hms, input.transcription.audio_duration_s
+    ));
 
     if input.stats.trimmed_silence_samples > 0 {
         lines.push(format!(
@@ -123,12 +132,17 @@ pub fn format_transcript_view(transcript: &Transcript) -> String {
     let duration_hms = format_duration_hms(transcript.audio_duration_s);
     let words = count_spoken_words(&transcript.raw_text);
 
-    [
+    let mut lines = vec![
         "==================================================".to_string(),
         format!("ID (DB)   : {}", transcript.id),
         format!("Título    : {}", display_title),
         format!("Perfil    : {}", transcript.profile),
         format!("Fuente    : {}", transcript.source_app),
+    ];
+    if let Some(ctx) = transcript.context.as_deref() {
+        lines.push(format!("Contexto  : {ctx}"));
+    }
+    lines.extend([
         format!("Idioma    : {}", transcript.detected_lang),
         format!(
             "Duración  : {} ({} s)",
@@ -139,8 +153,8 @@ pub fn format_transcript_view(transcript: &Transcript) -> String {
         "--------------------------------------------------".to_string(),
         transcript.raw_text.clone(),
         "==================================================".to_string(),
-    ]
-    .join("\n")
+    ]);
+    lines.join("\n")
 }
 
 pub fn format_transcript_list(items: &[Transcript]) -> String {
@@ -245,6 +259,7 @@ mod tests {
             job_id: 99,
             job_type: JobType::SynthesizeMd,
             title: "Daily Sprint 12",
+            context: Some("Cliente Acme"),
             profile_name: "reunion",
             source_app: "system",
             stats,
@@ -254,6 +269,7 @@ mod tests {
 
         assert!(output.contains("ID (DB)          : 42"));
         assert!(output.contains("Título           : Daily Sprint 12"));
+        assert!(output.contains("Contexto         : Cliente Acme"));
         assert!(output.contains("Duración         : 00:02:05 (125 s)"));
         assert!(output.contains("Silencio recort. : 00:00:25"));
         assert!(output.contains("5 palabras"));
@@ -265,6 +281,7 @@ mod tests {
         let transcript = Transcript {
             id: 7,
             title: "Clase SQLite WAL".to_string(),
+            context: Some("Bases de Datos".to_string()),
             source_app: "chrome".to_string(),
             profile: "clase".to_string(),
             detected_lang: "es".to_string(),
@@ -276,6 +293,7 @@ mod tests {
         let view = format_transcript_view(&transcript);
         assert!(view.contains("ID (DB)   : 7"));
         assert!(view.contains("Título    : Clase SQLite WAL"));
+        assert!(view.contains("Contexto  : Bases de Datos"));
         assert!(view.contains("[00:00:00] Contenido completo"));
 
         let list = format_transcript_list(&[transcript]);
