@@ -1,5 +1,7 @@
 use anyhow::Result;
-use vox_core::{Database, JobType, NewJob, NewTranscript, Transcript};
+use vox_core::{
+    Database, JobType, NewJob, NewRecording, NewTranscript, TranscribeJobOptions, Transcript,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedIngestion {
@@ -14,6 +16,15 @@ pub trait TranscriptRepository: Send {
         transcript: &NewTranscript,
         translate_to: Option<&str>,
     ) -> Result<PersistedIngestion>;
+}
+
+pub trait RecordingRepository: Send {
+    fn save_recording(&self, recording: &NewRecording) -> Result<i64>;
+    fn enqueue_transcribe_job(
+        &self,
+        recording_id: i64,
+        options: &TranscribeJobOptions,
+    ) -> Result<i64>;
 }
 
 pub trait TranscriptQuery: Send {
@@ -45,7 +56,8 @@ impl TranscriptRepository for SqliteTranscriptRepository {
         };
 
         let job_id = self.db.enqueue_job(&NewJob {
-            transcript_id,
+            recording_id: transcript.recording_id,
+            transcript_id: Some(transcript_id),
             job_type,
             target_lang,
             input_text: transcript.raw_text.clone(),
@@ -55,6 +67,27 @@ impl TranscriptRepository for SqliteTranscriptRepository {
             transcript_id,
             job_id,
             job_type,
+        })
+    }
+}
+
+impl RecordingRepository for SqliteTranscriptRepository {
+    fn save_recording(&self, recording: &NewRecording) -> Result<i64> {
+        self.db.insert_recording(recording)
+    }
+
+    fn enqueue_transcribe_job(
+        &self,
+        recording_id: i64,
+        options: &TranscribeJobOptions,
+    ) -> Result<i64> {
+        let payload = serde_json::to_string(options)?;
+        self.db.enqueue_job(&NewJob {
+            recording_id: Some(recording_id),
+            transcript_id: None,
+            job_type: JobType::Transcribe,
+            target_lang: options.language.clone(),
+            input_text: payload,
         })
     }
 }
@@ -80,6 +113,7 @@ mod tests {
 
         let result = repo.save_and_enqueue(
             &NewTranscript {
+                recording_id: None,
                 title: "Reunión semanal".to_string(),
                 context: Some("Cliente Acme".to_string()),
                 source_app: "system".to_string(),
@@ -102,12 +136,45 @@ mod tests {
     }
 
     #[test]
+    fn persists_recording_and_enqueues_transcribe_job() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        let repo = SqliteTranscriptRepository::new(db);
+
+        let rec_id = repo.save_recording(&NewRecording {
+            title: "Clase 1".to_string(),
+            context: Some("Rust".to_string()),
+            source_app: "chrome".to_string(),
+            profile: "clase".to_string(),
+            audio_path: "/data/audio/clase1.wav".to_string(),
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            duration_s: 90,
+            file_size_bytes: 17_280_000,
+        })?;
+        let job_id = repo.enqueue_transcribe_job(
+            rec_id,
+            &TranscribeJobOptions {
+                language: Some("es".to_string()),
+                auto_note: true,
+                translate_to: None,
+                profile: Some("clase".to_string()),
+                context: Some("Rust".to_string()),
+            },
+        )?;
+        assert!(rec_id > 0);
+        assert!(job_id > 0);
+        Ok(())
+    }
+
+    #[test]
     fn persists_transcript_and_enqueues_translate_when_requested() -> Result<()> {
         let db = Database::open_in_memory()?;
         let repo = SqliteTranscriptRepository::new(db);
 
         let result = repo.save_and_enqueue(
             &NewTranscript {
+                recording_id: None,
                 title: "Distributed Systems".to_string(),
                 context: None,
                 source_app: "chrome".to_string(),

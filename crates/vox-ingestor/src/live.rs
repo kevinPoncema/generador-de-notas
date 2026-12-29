@@ -417,6 +417,7 @@ where
             .map(str::to_string);
 
         let new_transcript = NewTranscript {
+            recording_id: None,
             title: title.clone(),
             context: normalized_context.clone(),
             source_app,

@@ -280,6 +280,7 @@ mod tests {
     fn formats_transcript_view_and_empty_list() {
         let transcript = Transcript {
             id: 7,
+            recording_id: None,
             title: "Clase SQLite WAL".to_string(),
             context: Some("Bases de Datos".to_string()),
             source_app: "chrome".to_string(),

@@ -5,7 +5,7 @@ use tracing::info;
 use vox_core::domain::{AudioCapturer, NewTranscript, Transcriber, TranscriptionResult};
 use vox_core::JobType;
 
-use crate::audio_file::load_wav_as_16khz_mono;
+use vox_service::load_wav_as_16khz_mono;
 use crate::control::{SessionCommand, SessionControl};
 use crate::presenter::derive_title;
 use crate::progress::ProgressReporter;
@@ -25,6 +25,7 @@ pub struct IngestionConfig {
     pub idle_poll_interval: Duration,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum IngestionOutcome {
     EmptyAudio {
@@ -281,6 +282,7 @@ where
             .map(str::to_string);
 
         let new_transcript = NewTranscript {
+            recording_id: None,
             title: title.clone(),
             context: normalized_context.clone(),
             source_app,
