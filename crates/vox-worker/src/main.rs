@@ -1,10 +1,5 @@
-mod llm_chain;
-mod obsidian;
 mod orchestrator;
-mod parser;
-mod prompt;
 mod repository;
-mod translator;
 
 use anyhow::Result;
 use clap::Parser;
@@ -14,19 +9,21 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 use vox_core::Database;
 use vox_rag::{LocalVaultRag, RagConfig};
-
-use crate::llm_chain::LlmChain;
-use crate::obsidian::ObsidianNoteWriter;
-use crate::orchestrator::{
-    ensure_profiles_dir_exists, JobExecutionOutcome, WorkerConfig, WorkerOrchestrator,
+use vox_service::{
+    normalize_whisper_language, resolve_default_threads, GpuMode, LazyWhisperService, LlmChain,
+    LocalTranslator, NoteSynthesisService, ObsidianNoteWriter,
 };
-use crate::repository::SqliteWorkerRepository;
-use crate::translator::LocalTranslator;
+
+use crate::orchestrator::{
+    ensure_profiles_dir_exists, AudioTranscriptionPipeline, JobExecutionOutcome, NotePipeline,
+    WorkerConfig, WorkerOrchestrator,
+};
+use crate::repository::{SqliteWorkerRepository, WorkerRepository};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "vox-worker",
-    about = "Consumidor asíncrono de cola SQLite con RAG independiente, Gemini -> OpenRouter y notas enlazadas en Obsidian"
+    about = "Consumidor ligero de cola SQLite que delega transcripción y síntesis de notas a vox-service"
 )]
 struct Cli {
     #[arg(long, env = "VOX_DB_PATH", default_value = "./data/vox_pipe.db")]
@@ -37,6 +34,18 @@ struct Cli {
 
     #[arg(long, env = "OBSIDIAN_VAULT_PATH", default_value = "./data/vault")]
     vault_path: PathBuf,
+
+    #[arg(long, env = "WHISPER_MODEL_PATH", default_value = "./models/ggml-small-q5_1.bin")]
+    model_path: PathBuf,
+
+    #[arg(long, env = "WHISPER_LANGUAGE", default_value = "es")]
+    language: String,
+
+    #[arg(long, env = "WHISPER_THREADS")]
+    threads: Option<i32>,
+
+    #[arg(long, env = "WHISPER_USE_GPU", default_value = "auto")]
+    use_gpu: String,
 
     #[arg(long, default_value_t = 1500)]
     poll_interval_ms: u64,
@@ -63,6 +72,16 @@ async fn main() -> Result<()> {
 
     let db = Database::open(&cli.db_path)?;
     let repository = SqliteWorkerRepository::new(db);
+
+    let threads = cli
+        .threads
+        .filter(|&t| t > 0)
+        .unwrap_or_else(resolve_default_threads);
+    let default_lang = normalize_whisper_language(Some(&cli.language));
+    let gpu_mode = GpuMode::parse(&cli.use_gpu)?;
+    let transcription_service =
+        LazyWhisperService::new(cli.model_path.clone(), default_lang, threads, gpu_mode);
+
     let rag = LocalVaultRag::new(
         &cli.vault_path,
         RagConfig {
@@ -71,18 +90,19 @@ async fn main() -> Result<()> {
             ..RagConfig::default()
         },
     );
-    let translator = LocalTranslator::new("local-nllb");
-    let synthesizer = LlmChain::from_env();
-    let writer = ObsidianNoteWriter::new(&cli.vault_path);
+    let note_service = NoteSynthesisService::new(
+        rag,
+        LocalTranslator::new("local-nllb"),
+        LlmChain::from_env(),
+        ObsidianNoteWriter::new(&cli.vault_path),
+        cli.profiles_dir.clone(),
+    );
 
     let orchestrator = WorkerOrchestrator::new(
         repository,
-        rag,
-        translator,
-        synthesizer,
-        writer,
+        transcription_service,
+        note_service,
         WorkerConfig {
-            profiles_dir: cli.profiles_dir.clone(),
             max_attempts: cli.max_attempts.max(1),
         },
     );
@@ -92,9 +112,10 @@ async fn main() -> Result<()> {
     info!(
         db = %cli.db_path.display(),
         vault = %cli.vault_path.display(),
+        whisper_model = %cli.model_path.display(),
         poll_ms = cli.poll_interval_ms,
         max_attempts = cli.max_attempts,
-        "Iniciando vox-worker"
+        "Iniciando vox-worker (cola delgada -> vox-service)"
     );
 
     run_worker_loop(&orchestrator, cli.poll_interval_ms, cli.once).await
@@ -107,17 +128,15 @@ fn init_runtime() {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
-async fn run_worker_loop<R, G, Tr, L, W>(
-    orchestrator: &WorkerOrchestrator<R, G, Tr, L, W>,
+async fn run_worker_loop<R, A, N>(
+    orchestrator: &WorkerOrchestrator<R, A, N>,
     poll_interval_ms: u64,
     once: bool,
 ) -> Result<()>
 where
-    R: crate::repository::WorkerRepository,
-    G: vox_rag::RagService,
-    Tr: vox_core::Translator,
-    L: crate::llm_chain::LlmSynthesizer,
-    W: crate::obsidian::NoteWriter,
+    R: WorkerRepository,
+    A: AudioTranscriptionPipeline,
+    N: NotePipeline,
 {
     loop {
         match orchestrator.process_next_job().await? {
@@ -140,7 +159,8 @@ where
                 }
                 tokio::time::sleep(Duration::from_millis(poll_interval_ms)).await;
             }
-            JobExecutionOutcome::Translated { .. }
+            JobExecutionOutcome::Transcribed { .. }
+            | JobExecutionOutcome::Translated { .. }
             | JobExecutionOutcome::Synthesized { .. }
             | JobExecutionOutcome::Failed { .. } => {}
         }

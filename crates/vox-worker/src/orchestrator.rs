@@ -1,24 +1,33 @@
 use anyhow::{anyhow, Result};
-use std::path::PathBuf;
+use async_trait::async_trait;
+use std::path::{Path, PathBuf};
 use tracing::{error, info, warn};
-use vox_core::{Job, JobType, NewJob, NewMetric, Profile, Transcript, Translator};
-use vox_rag::{RagQuery, RagService, VaultContext};
+use vox_core::{
+    Job, JobType, NewJob, NewMetric, NewNoteArtifact, NewTranscript, Recording,
+    TranscribeJobOptions, Transcript, TranscriptionResult, Translator,
+};
+use vox_rag::RagService;
+use vox_service::{
+    LazyWhisperService, LlmSynthesizer, NoteSynthesisService, NoteWriter, ServiceError,
+    SynthesizeNoteInput, SynthesizedNoteOutput, WriteMode, WrittenNote,
+};
 
-use crate::llm_chain::{LlmError, LlmSynthesizer};
-use crate::obsidian::{NoteWriter, WriteNoteContext, WrittenNote};
-use crate::parser::parse_llm_notes;
-use crate::prompt::build_synthesis_prompt;
 use crate::repository::WorkerRepository;
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
-    pub profiles_dir: PathBuf,
     pub max_attempts: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobExecutionOutcome {
     Idle,
+    Transcribed {
+        job_id: i64,
+        recording_id: i64,
+        transcript_id: i64,
+        chained_job_id: Option<i64>,
+    },
     Translated {
         job_id: i64,
         next_job_id: i64,
@@ -39,42 +48,94 @@ pub enum JobExecutionOutcome {
     },
 }
 
-enum ProcessingFailure {
-    Retryable(String),
-    Fatal(String),
+/// Puerto desacoplado de transcripción usado por la cola del worker.
+#[async_trait]
+pub trait AudioTranscriptionPipeline: Send + Sync {
+    async fn transcribe_wav(
+        &self,
+        wav_path: &Path,
+        language_override: Option<&str>,
+    ) -> Result<TranscriptionResult, ServiceError>;
 }
 
-pub struct WorkerOrchestrator<R, G, Tr, L, W> {
+#[async_trait]
+impl AudioTranscriptionPipeline for LazyWhisperService {
+    async fn transcribe_wav(
+        &self,
+        wav_path: &Path,
+        language_override: Option<&str>,
+    ) -> Result<TranscriptionResult, ServiceError> {
+        LazyWhisperService::transcribe_wav(self, wav_path, language_override).await
+    }
+}
+
+/// Puerto desacoplado de traducción y síntesis de notas usado por la cola del worker.
+#[async_trait]
+pub trait NotePipeline: Send + Sync {
+    async fn translate(
+        &self,
+        text: &str,
+        source_lang: &str,
+        target_lang: &str,
+    ) -> Result<String, ServiceError>;
+
+    async fn synthesize_notes(
+        &self,
+        input: SynthesizeNoteInput<'_>,
+    ) -> Result<SynthesizedNoteOutput, ServiceError>;
+}
+
+#[async_trait]
+impl<G, Tr, L, W> NotePipeline for NoteSynthesisService<G, Tr, L, W>
+where
+    G: RagService + Sync,
+    Tr: Translator,
+    L: LlmSynthesizer,
+    W: NoteWriter + Sync,
+{
+    async fn translate(
+        &self,
+        text: &str,
+        source_lang: &str,
+        target_lang: &str,
+    ) -> Result<String, ServiceError> {
+        NoteSynthesisService::translate(self, text, source_lang, target_lang).await
+    }
+
+    async fn synthesize_notes(
+        &self,
+        input: SynthesizeNoteInput<'_>,
+    ) -> Result<SynthesizedNoteOutput, ServiceError> {
+        NoteSynthesisService::synthesize_notes(self, input).await
+    }
+}
+
+/// Consumidor delgado de la cola SQLite.
+///
+/// Toda la lógica de negocio vive en `vox-service`.
+pub struct WorkerOrchestrator<R, A, N> {
     repository: R,
-    rag: G,
-    translator: Tr,
-    synthesizer: L,
-    writer: W,
+    transcription_service: A,
+    note_service: N,
     config: WorkerConfig,
 }
 
-impl<R, G, Tr, L, W> WorkerOrchestrator<R, G, Tr, L, W>
+impl<R, A, N> WorkerOrchestrator<R, A, N>
 where
     R: WorkerRepository,
-    G: RagService,
-    Tr: Translator,
-    L: LlmSynthesizer,
-    W: NoteWriter,
+    A: AudioTranscriptionPipeline,
+    N: NotePipeline,
 {
     pub fn new(
         repository: R,
-        rag: G,
-        translator: Tr,
-        synthesizer: L,
-        writer: W,
+        transcription_service: A,
+        note_service: N,
         config: WorkerConfig,
     ) -> Self {
         Self {
             repository,
-            rag,
-            translator,
-            synthesizer,
-            writer,
+            transcription_service,
+            note_service,
             config,
         }
     }
@@ -94,7 +155,8 @@ where
 
         info!(
             job_id = job.id,
-            transcript_id = job.transcript_id,
+            recording_id = ?job.recording_id,
+            transcript_id = ?job.transcript_id,
             job_type = %job.job_type,
             attempt = job.attempts,
             "Job reclamado de la cola"
@@ -106,49 +168,148 @@ where
         }
     }
 
-    async fn dispatch_job(&self, job: &Job) -> Result<JobExecutionOutcome, ProcessingFailure> {
-        let transcript = self.load_transcript(job.transcript_id)?;
-
+    async fn dispatch_job(&self, job: &Job) -> Result<JobExecutionOutcome, ServiceError> {
         match job.job_type {
-            JobType::Translate => self.execute_translate_job(job, &transcript).await,
-            JobType::SynthesizeMd => self.execute_synthesize_job(job, &transcript).await,
+            JobType::Transcribe => self.execute_transcribe_job(job).await,
+            JobType::Translate => self.execute_translate_job(job).await,
+            JobType::SynthesizeMd => self.execute_synthesize_job(job).await,
         }
     }
 
-    fn load_transcript(&self, transcript_id: i64) -> Result<Transcript, ProcessingFailure> {
-        self.repository
-            .get_transcript(transcript_id)
-            .map_err(|e| ProcessingFailure::Retryable(e.to_string()))?
-            .ok_or_else(|| {
-                ProcessingFailure::Fatal(format!("No existe la transcripción #{transcript_id}"))
+    async fn execute_transcribe_job(&self, job: &Job) -> Result<JobExecutionOutcome, ServiceError> {
+        let recording_id = job.recording_id.ok_or_else(|| {
+            ServiceError::fatal(format!(
+                "El job TRANSCRIBE #{} no tiene recording_id asociado",
+                job.id
+            ))
+        })?;
+
+        let recording = self.load_recording(recording_id)?;
+        let options = parse_transcribe_options(&job.input_text, job.target_lang.as_deref());
+
+        let result = self
+            .transcription_service
+            .transcribe_wav(Path::new(&recording.audio_path), options.language.as_deref())
+            .await?;
+
+        if result.text.trim().is_empty() {
+            return Err(ServiceError::fatal(
+                "Whisper no detectó voz inteligible en la grabación",
+            ));
+        }
+
+        let effective_profile = options
+            .profile
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&recording.profile)
+            .to_string();
+        let effective_context = options
+            .context
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| recording.context.clone());
+
+        let transcript_id = self
+            .repository
+            .insert_transcript(&NewTranscript {
+                recording_id: Some(recording.id),
+                title: recording.title.clone(),
+                context: effective_context,
+                source_app: recording.source_app.clone(),
+                profile: effective_profile,
+                detected_lang: result.detected_lang,
+                raw_text: result.text.clone(),
+                audio_duration_s: if result.audio_duration_s > 0 {
+                    result.audio_duration_s
+                } else {
+                    recording.duration_s
+                },
             })
+            .map_err(|e| ServiceError::retryable(e.to_string()))?;
+
+        let chained_job_id = if options.auto_note {
+            let (next_type, next_lang) = match options.translate_to.as_deref() {
+                Some(lang) if !lang.trim().is_empty() => {
+                    (JobType::Translate, Some(lang.trim().to_string()))
+                }
+                _ => (JobType::SynthesizeMd, None),
+            };
+            Some(
+                self.repository
+                    .enqueue_job(&NewJob {
+                        recording_id: Some(recording.id),
+                        transcript_id: Some(transcript_id),
+                        job_type: next_type,
+                        target_lang: next_lang,
+                        input_text: result.text,
+                    })
+                    .map_err(|e| ServiceError::retryable(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+
+        self.repository
+            .mark_job_done(job.id)
+            .map_err(|e| ServiceError::retryable(e.to_string()))?;
+        self.repository
+            .insert_metric(&NewMetric {
+                job_id: job.id,
+                provider: "whisper-local".to_string(),
+                tokens_in: 0,
+                tokens_out: 0,
+                cost_usd: 0.0,
+                output_path: Some(recording.audio_path),
+            })
+            .map_err(|e| ServiceError::retryable(e.to_string()))?;
+
+        info!(
+            job_id = job.id,
+            recording_id,
+            transcript_id,
+            chained_job_id = ?chained_job_id,
+            "Transcripción completada desde la cola"
+        );
+
+        Ok(JobExecutionOutcome::Transcribed {
+            job_id: job.id,
+            recording_id,
+            transcript_id,
+            chained_job_id,
+        })
     }
 
-    async fn execute_translate_job(
-        &self,
-        job: &Job,
-        transcript: &Transcript,
-    ) -> Result<JobExecutionOutcome, ProcessingFailure> {
+    async fn execute_translate_job(&self, job: &Job) -> Result<JobExecutionOutcome, ServiceError> {
+        let transcript_id = job.transcript_id.ok_or_else(|| {
+            ServiceError::fatal(format!(
+                "El job TRANSLATE #{} no tiene transcript_id asociado",
+                job.id
+            ))
+        })?;
+        let transcript = self.load_transcript(transcript_id)?;
         let target_lang = job.target_lang.as_deref().unwrap_or("es");
+
         let translated = self
-            .translator
+            .note_service
             .translate(&job.input_text, &transcript.detected_lang, target_lang)
-            .await
-            .map_err(|e| ProcessingFailure::Retryable(e.to_string()))?;
+            .await?;
 
         let next_job_id = self
             .repository
             .enqueue_job(&NewJob {
-                transcript_id: job.transcript_id,
+                recording_id: job.recording_id.or(transcript.recording_id),
+                transcript_id: Some(transcript.id),
                 job_type: JobType::SynthesizeMd,
                 target_lang: None,
                 input_text: translated,
             })
-            .map_err(|e| ProcessingFailure::Retryable(e.to_string()))?;
+            .map_err(|e| ServiceError::retryable(e.to_string()))?;
 
         self.repository
             .mark_job_done(job.id)
-            .map_err(|e| ProcessingFailure::Retryable(e.to_string()))?;
+            .map_err(|e| ServiceError::retryable(e.to_string()))?;
         self.repository
             .insert_metric(&NewMetric {
                 job_id: job.id,
@@ -158,7 +319,7 @@ where
                 cost_usd: 0.0,
                 output_path: None,
             })
-            .map_err(|e| ProcessingFailure::Retryable(e.to_string()))?;
+            .map_err(|e| ServiceError::retryable(e.to_string()))?;
 
         info!(
             job_id = job.id,
@@ -172,94 +333,88 @@ where
         })
     }
 
-    async fn execute_synthesize_job(
-        &self,
-        job: &Job,
-        transcript: &Transcript,
-    ) -> Result<JobExecutionOutcome, ProcessingFailure> {
-        let profile = Profile::load_by_name(&self.config.profiles_dir, &transcript.profile)
-            .map_err(|e| ProcessingFailure::Fatal(e.to_string()))?;
+    async fn execute_synthesize_job(&self, job: &Job) -> Result<JobExecutionOutcome, ServiceError> {
+        let transcript_id = job.transcript_id.ok_or_else(|| {
+            ServiceError::fatal(format!(
+                "El job SYNTHESIZE_MD #{} no tiene transcript_id asociado",
+                job.id
+            ))
+        })?;
+        let transcript = self.load_transcript(transcript_id)?;
 
-        let vault_context = self.retrieve_rag_context(&profile, transcript, &job.input_text);
-        let prompt = build_synthesis_prompt(&profile, transcript, &job.input_text, &vault_context);
+        let (profile_override, context_override) =
+            parse_synthesize_overrides(job.target_lang.as_deref());
 
         let synthesis = self
-            .synthesizer
-            .synthesize(&prompt)
-            .await
-            .map_err(map_llm_error)?;
+            .note_service
+            .synthesize_notes(SynthesizeNoteInput {
+                transcript: &transcript,
+                input_text: &job.input_text,
+                profile_override: profile_override.as_deref(),
+                context_override: context_override.as_deref(),
+            })
+            .await?;
 
-        let parsed_notes = parse_llm_notes(&synthesis.markdown)
-            .map_err(|e| ProcessingFailure::Fatal(e.to_string()))?;
-
-        let written_notes = self
-            .writer
-            .write_notes(
-                &parsed_notes,
-                &WriteNoteContext {
-                    profile: &profile,
-                    transcript,
-                    provider: &synthesis.provider,
-                },
-            )
-            .map_err(|e| ProcessingFailure::Fatal(e.to_string()))?;
-
-        self.record_synthesis_completion(job.id, &synthesis, &written_notes)
-            .map_err(|e| ProcessingFailure::Retryable(e.to_string()))?;
-
-        info!(
-            job_id = job.id,
-            provider = %synthesis.provider,
-            notes_written = written_notes.len(),
-            "Síntesis completada y escrita en Obsidian"
-        );
+        self.record_synthesis_completion(job, &transcript, &synthesis)
+            .map_err(|e| ServiceError::retryable(e.to_string()))?;
 
         Ok(JobExecutionOutcome::Synthesized {
             job_id: job.id,
             provider: synthesis.provider,
-            written_notes,
+            written_notes: synthesis.written_notes,
         })
     }
 
-    fn retrieve_rag_context(
-        &self,
-        profile: &Profile,
-        transcript: &Transcript,
-        query_text: &str,
-    ) -> VaultContext {
-        let query = RagQuery {
-            base_subdir: profile.output_subdir.clone(),
-            context_folder: transcript.context.clone(),
-            query_text: query_text.to_string(),
-        };
+    fn load_recording(&self, recording_id: i64) -> Result<Recording, ServiceError> {
+        self.repository
+            .get_recording(recording_id)
+            .map_err(|e| ServiceError::retryable(e.to_string()))?
+            .ok_or_else(|| {
+                ServiceError::fatal(format!("No existe la grabación #{recording_id}"))
+            })
+    }
 
-        match self.rag.retrieve(&query) {
-            Ok(ctx) => ctx,
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    "Servicio RAG falló; continuando síntesis sin contexto previo del Vault"
-                );
-                VaultContext::default()
-            }
-        }
+    fn load_transcript(&self, transcript_id: i64) -> Result<Transcript, ServiceError> {
+        self.repository
+            .get_transcript(transcript_id)
+            .map_err(|e| ServiceError::retryable(e.to_string()))?
+            .ok_or_else(|| {
+                ServiceError::fatal(format!("No existe la transcripción #{transcript_id}"))
+            })
     }
 
     fn record_synthesis_completion(
         &self,
-        job_id: i64,
-        synthesis: &vox_core::SynthesisResult,
-        written_notes: &[WrittenNote],
+        job: &Job,
+        transcript: &Transcript,
+        synthesis: &SynthesizedNoteOutput,
     ) -> Result<()> {
-        let output_paths = written_notes
+        let recording_id = job.recording_id.or(transcript.recording_id);
+        for note in &synthesis.written_notes {
+            let mode = match note.mode {
+                WriteMode::Created => "created",
+                WriteMode::Appended => "appended",
+            };
+            self.repository.insert_note(&NewNoteArtifact {
+                recording_id,
+                transcript_id: Some(transcript.id),
+                title: note.title.clone(),
+                file_path: note.path.display().to_string(),
+                provider: synthesis.provider.clone(),
+                write_mode: mode.to_string(),
+            })?;
+        }
+
+        let output_paths = synthesis
+            .written_notes
             .iter()
             .map(|n| n.path.display().to_string())
             .collect::<Vec<_>>()
             .join(";");
 
-        self.repository.mark_job_done(job_id)?;
+        self.repository.mark_job_done(job.id)?;
         self.repository.insert_metric(&NewMetric {
-            job_id,
+            job_id: job.id,
             provider: synthesis.provider.clone(),
             tokens_in: synthesis.tokens_in,
             tokens_out: synthesis.tokens_out,
@@ -276,10 +431,10 @@ where
     fn handle_job_failure(
         &self,
         job: &Job,
-        failure: ProcessingFailure,
+        failure: ServiceError,
     ) -> Result<JobExecutionOutcome> {
         match failure {
-            ProcessingFailure::Retryable(reason) if job.attempts < self.config.max_attempts => {
+            ServiceError::Retryable(reason) if job.attempts < self.config.max_attempts => {
                 warn!(
                     job_id = job.id,
                     attempt = job.attempts,
@@ -294,7 +449,7 @@ where
                     reason,
                 })
             }
-            ProcessingFailure::Retryable(reason) | ProcessingFailure::Fatal(reason) => {
+            ServiceError::Retryable(reason) | ServiceError::Fatal(reason) => {
                 error!(job_id = job.id, reason = %reason, "Job marcado como FAILED");
                 self.repository.mark_job_failed(job.id, &reason)?;
                 Ok(JobExecutionOutcome::Failed {
@@ -306,11 +461,41 @@ where
     }
 }
 
-fn map_llm_error(err: LlmError) -> ProcessingFailure {
-    match err {
-        LlmError::Retryable(msg) => ProcessingFailure::Retryable(msg),
-        LlmError::Fatal(msg) => ProcessingFailure::Fatal(msg),
+fn parse_transcribe_options(input_text: &str, target_lang: Option<&str>) -> TranscribeJobOptions {
+    let mut opts = if input_text.trim().starts_with('{') {
+        serde_json::from_str::<TranscribeJobOptions>(input_text).unwrap_or_default()
+    } else {
+        TranscribeJobOptions::default()
+    };
+    if opts.language.is_none() {
+        opts.language = target_lang
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
     }
+    opts
+}
+
+fn parse_synthesize_overrides(target_lang: Option<&str>) -> (Option<String>, Option<String>) {
+    let Some(raw) = target_lang.map(str::trim).filter(|s| s.starts_with('{')) else {
+        return (None, None);
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return (None, None);
+    };
+    let profile = value
+        .get("profile")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let context = value
+        .get("context")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (profile, context)
 }
 
 pub fn ensure_profiles_dir_exists(dir: &PathBuf) -> Result<()> {
@@ -326,17 +511,33 @@ pub fn ensure_profiles_dir_exists(dir: &PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
     use std::fs;
     use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
-    use vox_core::{Database, NewTranscript, SynthesisResult};
-    use vox_rag::{LocalVaultRag, RagConfig};
+    use vox_core::{Database, NewRecording, SynthesisResult};
+    use vox_rag::{LocalVaultRag, RagConfig, RagQuery, VaultContext};
+    use vox_service::{LlmError, LocalTranslator, ObsidianNoteWriter, SynthesisPrompt};
 
-    use crate::obsidian::{ObsidianNoteWriter, WriteMode};
-    use crate::prompt::SynthesisPrompt;
     use crate::repository::SqliteWorkerRepository;
-    use crate::translator::LocalTranslator;
+
+    struct FakeAudioPipeline {
+        response: Result<TranscriptionResult, ServiceError>,
+    }
+
+    #[async_trait]
+    impl AudioTranscriptionPipeline for FakeAudioPipeline {
+        async fn transcribe_wav(
+            &self,
+            _wav_path: &Path,
+            _language_override: Option<&str>,
+        ) -> Result<TranscriptionResult, ServiceError> {
+            self.response.clone().map(|r| TranscriptionResult {
+                detected_lang: r.detected_lang,
+                text: r.text,
+                audio_duration_s: r.audio_duration_s,
+            })
+        }
+    }
 
     struct FakeSynthesizer {
         response: Result<SynthesisResult, LlmError>,
@@ -394,8 +595,8 @@ mod tests {
     impl NoteWriter for FailingWriter {
         fn write_notes(
             &self,
-            _notes: &[crate::parser::ParsedNote],
-            _ctx: &WriteNoteContext<'_>,
+            _notes: &[vox_service::ParsedNote],
+            _ctx: &vox_service::WriteNoteContext<'_>,
         ) -> Result<Vec<WrittenNote>> {
             Err(anyhow!("Permiso denegado en el Vault"))
         }
@@ -412,6 +613,16 @@ mod tests {
         Ok(dir)
     }
 
+    fn fake_audio_ok() -> FakeAudioPipeline {
+        FakeAudioPipeline {
+            response: Ok(TranscriptionResult {
+                detected_lang: "es".to_string(),
+                text: "[00:00:00] Audio transcrito desde el worker".to_string(),
+                audio_duration_s: 60,
+            }),
+        }
+    }
+
     fn seed_job(
         db: &Database,
         profile: &str,
@@ -421,6 +632,7 @@ mod tests {
         text: &str,
     ) -> Result<(i64, i64)> {
         let tid = db.insert_transcript(&NewTranscript {
+            recording_id: None,
             title: "Sesión Sistemas".to_string(),
             context: context.map(str::to_string),
             source_app: "chrome".to_string(),
@@ -430,12 +642,75 @@ mod tests {
             audio_duration_s: 180,
         })?;
         let jid = db.enqueue_job(&NewJob {
-            transcript_id: tid,
+            recording_id: None,
+            transcript_id: Some(tid),
             job_type,
             target_lang: target_lang.map(str::to_string),
             input_text: text.to_string(),
         })?;
         Ok((tid, jid))
+    }
+
+    #[tokio::test]
+    async fn happy_path_transcribes_recording_and_chains_note_when_requested() -> Result<()> {
+        let vault = create_temp_vault("transcribe_chain")?;
+        let db = Database::open_in_memory()?;
+        let rid = db.insert_recording(&NewRecording {
+            title: "Clase Raft".to_string(),
+            context: Some("Sistemas".to_string()),
+            source_app: "system".to_string(),
+            profile: "clase".to_string(),
+            audio_path: "/tmp/fake.wav".to_string(),
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            duration_s: 60,
+            file_size_bytes: 1_000_000,
+        })?;
+        let opts = serde_json::to_string(&TranscribeJobOptions {
+            language: Some("es".to_string()),
+            auto_note: true,
+            translate_to: None,
+            profile: None,
+            context: None,
+        })?;
+        db.enqueue_job(&NewJob {
+            recording_id: Some(rid),
+            transcript_id: None,
+            job_type: JobType::Transcribe,
+            target_lang: Some("es".to_string()),
+            input_text: opts,
+        })?;
+
+        let (synth, _) = FakeSynthesizer::ok("gemini:flash", "# Raft\nResumen.");
+        let note_service = NoteSynthesisService::new(
+            LocalVaultRag::new(&vault, RagConfig::default()),
+            LocalTranslator::new("local-nllb"),
+            synth,
+            ObsidianNoteWriter::new(&vault),
+            profiles_dir(),
+        );
+        let orch = WorkerOrchestrator::new(
+            SqliteWorkerRepository::new(db),
+            fake_audio_ok(),
+            note_service,
+            WorkerConfig { max_attempts: 3 },
+        );
+
+        let first = orch.process_next_job().await?;
+        assert!(matches!(
+            first,
+            JobExecutionOutcome::Transcribed {
+                chained_job_id: Some(_),
+                ..
+            }
+        ));
+
+        let second = orch.process_next_job().await?;
+        assert!(matches!(second, JobExecutionOutcome::Synthesized { .. }));
+
+        fs::remove_dir_all(&vault)?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -485,16 +760,18 @@ Ver primero [[consenso-raft]].
 "#;
 
         let (synth, captured) = FakeSynthesizer::ok("gemini:gemini-2.5-flash", llm_response);
-        let orch = WorkerOrchestrator::new(
-            SqliteWorkerRepository::new(db),
+        let note_service = NoteSynthesisService::new(
             LocalVaultRag::new(&vault, RagConfig::default()),
             LocalTranslator::new("local-nllb"),
             synth,
             ObsidianNoteWriter::new(&vault),
-            WorkerConfig {
-                profiles_dir: profiles_dir(),
-                max_attempts: 3,
-            },
+            profiles_dir(),
+        );
+        let orch = WorkerOrchestrator::new(
+            SqliteWorkerRepository::new(db),
+            fake_audio_ok(),
+            note_service,
+            WorkerConfig { max_attempts: 3 },
         );
 
         let outcome = orch.process_next_job().await?;
@@ -535,16 +812,18 @@ Ver primero [[consenso-raft]].
         )?;
 
         let (synth, _) = FakeSynthesizer::ok("openrouter:deepseek", "# Minuta\nAcuerdos.");
-        let orch = WorkerOrchestrator::new(
-            SqliteWorkerRepository::new(db),
+        let note_service = NoteSynthesisService::new(
             LocalVaultRag::new(&vault, RagConfig::default()),
             LocalTranslator::new("local-nllb"),
             synth,
             ObsidianNoteWriter::new(&vault),
-            WorkerConfig {
-                profiles_dir: profiles_dir(),
-                max_attempts: 3,
-            },
+            profiles_dir(),
+        );
+        let orch = WorkerOrchestrator::new(
+            SqliteWorkerRepository::new(db),
+            fake_audio_ok(),
+            note_service,
+            WorkerConfig { max_attempts: 3 },
         );
 
         let first = orch.process_next_job().await?;
@@ -574,16 +853,18 @@ Ver primero [[consenso-raft]].
         )?;
 
         let (synth, _) = FakeSynthesizer::ok("gemini", "# Minuta\nAcuerdos clave.");
-        let orch = WorkerOrchestrator::new(
-            SqliteWorkerRepository::new(db),
+        let note_service = NoteSynthesisService::new(
             FailingRag,
             LocalTranslator::new("local-nllb"),
             synth,
             ObsidianNoteWriter::new(&vault),
-            WorkerConfig {
-                profiles_dir: profiles_dir(),
-                max_attempts: 3,
-            },
+            profiles_dir(),
+        );
+        let orch = WorkerOrchestrator::new(
+            SqliteWorkerRepository::new(db),
+            fake_audio_ok(),
+            note_service,
+            WorkerConfig { max_attempts: 3 },
         );
 
         let outcome = orch.process_next_job().await?;
@@ -606,20 +887,25 @@ Ver primero [[consenso-raft]].
         )?;
 
         let (synth, _) = FakeSynthesizer::err(LlmError::Retryable("HTTP 429".to_string()));
-        let orch = WorkerOrchestrator::new(
-            SqliteWorkerRepository::new(db),
+        let note_service = NoteSynthesisService::new(
             LocalVaultRag::new(&vault, RagConfig::default()),
             LocalTranslator::new("local-nllb"),
             synth,
             ObsidianNoteWriter::new(&vault),
-            WorkerConfig {
-                profiles_dir: profiles_dir(),
-                max_attempts: 2,
-            },
+            profiles_dir(),
+        );
+        let orch = WorkerOrchestrator::new(
+            SqliteWorkerRepository::new(db),
+            fake_audio_ok(),
+            note_service,
+            WorkerConfig { max_attempts: 2 },
         );
 
         let attempt_1 = orch.process_next_job().await?;
-        assert!(matches!(attempt_1, JobExecutionOutcome::Requeued { attempt: 1, .. }));
+        assert!(matches!(
+            attempt_1,
+            JobExecutionOutcome::Requeued { attempt: 1, .. }
+        ));
 
         let attempt_2 = orch.process_next_job().await?;
         assert!(matches!(attempt_2, JobExecutionOutcome::Failed { .. }));
@@ -636,18 +922,26 @@ Ver primero [[consenso-raft]].
         let vault = create_temp_vault("fatal")?;
 
         let db_fatal_llm = Database::open_in_memory()?;
-        seed_job(&db_fatal_llm, "clase", None, JobType::SynthesizeMd, None, "hola")?;
+        seed_job(
+            &db_fatal_llm,
+            "clase",
+            None,
+            JobType::SynthesizeMd,
+            None,
+            "hola",
+        )?;
         let (synth_fatal, _) = FakeSynthesizer::err(LlmError::Fatal("401 unauthorized".to_string()));
         let orch1 = WorkerOrchestrator::new(
             SqliteWorkerRepository::new(db_fatal_llm),
-            LocalVaultRag::new(&vault, RagConfig::default()),
-            LocalTranslator::new("local-nllb"),
-            synth_fatal,
-            ObsidianNoteWriter::new(&vault),
-            WorkerConfig {
-                profiles_dir: profiles_dir(),
-                max_attempts: 3,
-            },
+            fake_audio_ok(),
+            NoteSynthesisService::new(
+                LocalVaultRag::new(&vault, RagConfig::default()),
+                LocalTranslator::new("local-nllb"),
+                synth_fatal,
+                ObsidianNoteWriter::new(&vault),
+                profiles_dir(),
+            ),
+            WorkerConfig { max_attempts: 3 },
         );
         assert!(matches!(
             orch1.process_next_job().await?,
@@ -666,14 +960,15 @@ Ver primero [[consenso-raft]].
         let (synth_ok, _) = FakeSynthesizer::ok("gemini", "# Nota");
         let orch2 = WorkerOrchestrator::new(
             SqliteWorkerRepository::new(db_missing_profile),
-            LocalVaultRag::new(&vault, RagConfig::default()),
-            LocalTranslator::new("local-nllb"),
-            synth_ok,
-            ObsidianNoteWriter::new(&vault),
-            WorkerConfig {
-                profiles_dir: profiles_dir(),
-                max_attempts: 3,
-            },
+            fake_audio_ok(),
+            NoteSynthesisService::new(
+                LocalVaultRag::new(&vault, RagConfig::default()),
+                LocalTranslator::new("local-nllb"),
+                synth_ok,
+                ObsidianNoteWriter::new(&vault),
+                profiles_dir(),
+            ),
+            WorkerConfig { max_attempts: 3 },
         );
         assert!(matches!(
             orch2.process_next_job().await?,
@@ -681,18 +976,26 @@ Ver primero [[consenso-raft]].
         ));
 
         let db_writer_fail = Database::open_in_memory()?;
-        seed_job(&db_writer_fail, "clase", None, JobType::SynthesizeMd, None, "hola")?;
+        seed_job(
+            &db_writer_fail,
+            "clase",
+            None,
+            JobType::SynthesizeMd,
+            None,
+            "hola",
+        )?;
         let (synth_ok2, _) = FakeSynthesizer::ok("gemini", "# Nota");
         let orch3 = WorkerOrchestrator::new(
             SqliteWorkerRepository::new(db_writer_fail),
-            LocalVaultRag::new(&vault, RagConfig::default()),
-            LocalTranslator::new("local-nllb"),
-            synth_ok2,
-            FailingWriter,
-            WorkerConfig {
-                profiles_dir: profiles_dir(),
-                max_attempts: 3,
-            },
+            fake_audio_ok(),
+            NoteSynthesisService::new(
+                LocalVaultRag::new(&vault, RagConfig::default()),
+                LocalTranslator::new("local-nllb"),
+                synth_ok2,
+                FailingWriter,
+                profiles_dir(),
+            ),
+            WorkerConfig { max_attempts: 3 },
         );
         assert!(matches!(
             orch3.process_next_job().await?,
