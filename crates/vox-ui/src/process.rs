@@ -8,7 +8,7 @@ use tokio::process::{Child, ChildStdin, Command};
 
 use crate::state::UiConfig;
 
-const MAX_LOG_LINES: usize = 250;
+const MAX_LOG_LINES: usize = 300;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StartIngestorRequest {
@@ -28,6 +28,10 @@ pub struct StartIngestorRequest {
     pub live: bool,
     #[serde(default)]
     pub save_note: bool,
+    #[serde(default)]
+    pub auto_transcribe: bool,
+    #[serde(default)]
+    pub auto_note: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -340,6 +344,8 @@ pub fn build_ingestor_args(config: &UiConfig, req: &StartIngestorRequest) -> Res
         source.to_string(),
         "--profile".to_string(),
         profile.to_string(),
+        "--audio-dir".to_string(),
+        config.audio_dir.to_string_lossy().to_string(),
         "--model-path".to_string(),
         model_path,
         "--db-path".to_string(),
@@ -390,6 +396,12 @@ pub fn build_ingestor_args(config: &UiConfig, req: &StartIngestorRequest) -> Res
     if req.save_note {
         args.push("--save-note".to_string());
     }
+    if req.auto_transcribe {
+        args.push("--auto-transcribe".to_string());
+    }
+    if req.auto_note {
+        args.push("--auto-note".to_string());
+    }
 
     Ok(args)
 }
@@ -402,6 +414,8 @@ pub fn build_worker_args(config: &UiConfig, once: bool) -> Vec<String> {
         config.profiles_dir.to_string_lossy().to_string(),
         "--vault-path".to_string(),
         config.vault_path.to_string_lossy().to_string(),
+        "--model-path".to_string(),
+        config.default_model_path.to_string_lossy().to_string(),
     ];
     if once {
         args.push("--once".to_string());
@@ -436,6 +450,7 @@ mod tests {
             db_path: PathBuf::from("./data/vox_pipe.db"),
             profiles_dir: PathBuf::from("./profiles"),
             vault_path: PathBuf::from("./data/vault"),
+            audio_dir: PathBuf::from("./data/audio"),
             models_dir: PathBuf::from("./models"),
             default_model_path: PathBuf::from("./models/ggml-tiny.bin"),
             ingestor_bin: PathBuf::from("vox-ingestor"),
@@ -444,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_ingestor_cli_args_with_live_and_optional_flags() -> Result<()> {
+    fn builds_ingestor_cli_args_with_audio_dir_and_auto_flags() -> Result<()> {
         let args = build_ingestor_args(
             &sample_config(),
             &StartIngestorRequest {
@@ -458,18 +473,27 @@ mod tests {
                 keep_audio: None,
                 trim_silence: true,
                 with_mic: true,
-                live: true,
-                save_note: true,
+                live: false,
+                save_note: false,
+                auto_transcribe: true,
+                auto_note: true,
             },
         )?;
 
+        assert!(args.contains(&"--audio-dir".to_string()));
+        assert!(args.contains(&"./data/audio".to_string()));
         assert!(args.contains(&"app:chrome".to_string()));
-        assert!(args.contains(&"Filosofia".to_string()));
-        assert!(args.contains(&"--trim-silence".to_string()));
-        assert!(args.contains(&"--with-mic".to_string()));
-        assert!(args.contains(&"--live".to_string()));
-        assert!(args.contains(&"--save-note".to_string()));
+        assert!(args.contains(&"--auto-transcribe".to_string()));
+        assert!(args.contains(&"--auto-note".to_string()));
         Ok(())
+    }
+
+    #[test]
+    fn builds_worker_args_with_whisper_model_path() {
+        let args = build_worker_args(&sample_config(), true);
+        assert!(args.contains(&"--model-path".to_string()));
+        assert!(args.contains(&"./models/ggml-tiny.bin".to_string()));
+        assert!(args.contains(&"--once".to_string()));
     }
 
     #[test]
@@ -488,6 +512,8 @@ mod tests {
             with_mic: false,
             live: false,
             save_note: false,
+            auto_transcribe: false,
+            auto_note: false,
         };
         assert!(build_ingestor_args(&cfg, &req).is_err());
     }

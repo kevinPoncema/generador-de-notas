@@ -18,7 +18,7 @@ use crate::state::{AppState, UiConfig};
 #[derive(Debug, Parser)]
 #[command(
     name = "vox-ui",
-    about = "Mini interfaz web local para controlar vox-ingestor, vox-worker y visualizar estadísticas"
+    about = "Panel web local para gestionar audio crudo, transcripciones, notas de Obsidian, procesos y estadísticas"
 )]
 struct Cli {
     #[arg(long, default_value = "127.0.0.1")]
@@ -35,6 +35,9 @@ struct Cli {
 
     #[arg(long, env = "OBSIDIAN_VAULT_PATH", default_value = "./data/vault")]
     vault_path: PathBuf,
+
+    #[arg(long, env = "AUDIO_ARCHIVE_DIR", default_value = "./data/audio")]
+    audio_dir: PathBuf,
 
     #[arg(long, default_value = "./models")]
     models_dir: PathBuf,
@@ -57,6 +60,7 @@ async fn main() -> Result<()> {
         db_path: cli.db_path,
         profiles_dir: cli.profiles_dir,
         vault_path: cli.vault_path,
+        audio_dir: cli.audio_dir,
         models_dir: cli.models_dir,
         default_model_path: cli.default_model_path,
         ingestor_bin: resolve_sibling_binary("vox-ingestor"),

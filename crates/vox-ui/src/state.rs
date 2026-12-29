@@ -9,6 +9,7 @@ pub struct UiConfig {
     pub db_path: PathBuf,
     pub profiles_dir: PathBuf,
     pub vault_path: PathBuf,
+    pub audio_dir: PathBuf,
     pub models_dir: PathBuf,
     pub default_model_path: PathBuf,
     pub ingestor_bin: PathBuf,
