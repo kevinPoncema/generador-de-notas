@@ -1,12 +1,15 @@
 # Documentación de `vox-pipe`
 
-`vox-pipe` es un pipeline local en Rust de bajo consumo (CPU y RAM) para capturar audio del sistema o de una aplicación específica, transcribirlo localmente con `whisper.cpp` y sintetizar notas estructuradas en Markdown para un Vault de Obsidian.
+`vox-pipe` es un pipeline local en Rust de bajo consumo (CPU y RAM, con aceleración GPU opcional vía CUDA o Vulkan) organizado alrededor de **3 artefactos independientes**:
+1. **Audio crudo de alta calidad** (WAV 48 kHz estéreo 16-bit guardado en `AUDIO_ARCHIVE_DIR`, reproducible desde el panel web).
+2. **Transcripción textual** (generada con `whisper.cpp` bajo demanda o con `--auto-transcribe`, con filtro de silencios en memoria que preserva los timestamps originales).
+3. **Nota estructurada en Obsidian** (generada por `vox-service` con `vox-rag`, chunking Map-Reduce para clases largas y cadena configurable Gemini / OpenRouter).
 
 ## Índice de guías
 
-1. **[Guía de Uso (`GUIA_DE_USO.md`)](./GUIA_DE_USO.md)** — Cómo compilar con Docker, descargar modelos de Whisper, grabar audio del sistema o de una app, transcribir `.wav`, usar `vox-worker` y personalizar perfiles `.toml`.
-2. **[Arquitectura y Base de Datos (`ARQUITECTURA.md`)](./ARQUITECTURA.md)** — Cómo está dividido el workspace Rust (`vox-core`, `vox-ingestor`, `vox-worker`), patrón Orquestador + SOLID, flujo diferido y esquema SQLite WAL.
-3. **[Desarrollo y Tests (`DESARROLLO_Y_TESTS.md`)](./DESARROLLO_Y_TESTS.md)** — Entorno aislado con Docker, ejecución de pruebas (happy path, casos borde y bad paths) y flujo de commits.
+1. **[Guía de Uso (`GUIA_DE_USO.md`)](./GUIA_DE_USO.md)** — Compilación (CPU, CUDA y Vulkan), modelos cuantizados de Whisper, grabación de audio HQ, solicitud de transcripciones/notas, timestamps clicables y perfiles `.toml`.
+2. **[Arquitectura y Base de Datos (`ARQUITECTURA.md`)](./ARQUITECTURA.md)** — Workspace de 6 crates (`vox-core`, `vox-rag`, `vox-service`, `vox-ingestor`, `vox-worker`, `vox-ui`), lógica de negocio desacoplada, Map-Reduce y esquema SQLite WAL.
+3. **[Desarrollo y Tests (`DESARROLLO_Y_TESTS.md`)](./DESARROLLO_Y_TESTS.md)** — Entorno Docker, suite de 91 pruebas y convenciones de commits.
 
 ---
 
@@ -14,14 +17,11 @@
 
 | Componente | Estado | Detalle |
 |---|---|---|
-| Entorno Docker (`Dockerfile.builder` + `docker-compose.yml`) | Listo | Ubuntu 24.04 con Rust estable, CMake, Clang, `libpulse-dev` y `libssl-dev`. |
-| `vox-core` (DB SQLite WAL, DSP 16 kHz, perfiles TOML) | Listo | Crea tablas y migra columnas (`title`, `context`) automáticamente; cola atómica con `UPDATE ... RETURNING`, recuperación de jobs y reintentos. |
-| `vox-rag` (Servicio RAG independiente y ligero) | Listo | Crate desacoplado (`LocalVaultRag` / trait `RagService`) sin dependencias pesadas: carpetas existentes, catálogo de títulos y BM25 en memoria. |
-| `vox-ingestor` — Flujo B (Diferido) + Orquestador | Listo | Graba solo al terminar por orden del usuario (`q`/`Ctrl+C`), pausa manual (`p`), `--context`, `--trim-silence`, `--keep-audio`, barra de progreso y consulta por consola. |
-| `vox-ingestor` — Captura Linux (PipeWire / PulseAudio) | Listo | Soporta `--source system` (todo el sistema) y `--source app:<nombre>` (aislamiento con `null-sink` + restauración automática). |
-| `vox-ingestor` — Motor `whisper.cpp` + lector `.wav` | Listo | Transcripción local en CPU con autodetección de idioma y timestamps `[HH:MM:SS]`. |
-| `vox-worker` — Orquestador + Gemini/OpenRouter + Obsidian | Listo | Mismo prompt para Gemini (degradación progresiva) y OpenRouter (fallback), salida multi-nota con delimitadores `<<<VOX_NOTE_START>>>`, enlaces entre notas, append seguro si la nota existe y reintentos automáticos. |
-| `vox-ui` — Mini Web UI local unificada + Estadísticas | Listo | Servidor web ligero embebido (`http://127.0.0.1:7878`) que controla `vox-ingestor` y `vox-worker`, muestra consolas en vivo, cola de jobs, visor de transcripciones y KPIs/gráficos por proveedor y perfil. |
-| `vox-ingestor` — Captura Windows (WASAPI) | Pendiente | Stub preparado en `crates/vox-ingestor/src/windows_wasapi.rs`. |
-| `vox-worker` — Traductor local real (NLLB/ONNX) | Pendiente | Adaptador desacoplado en `crates/vox-worker/src/translator.rs` (actualmente simulado). |
-| `vox-ingestor` — Modo `--live` (tiempo real + `--save-note`) | Listo | Transcribe por frases en consola sin tocar SQLite por defecto; con `--save-note` une todos los trozos y timestamps sin reprocesar audio. |
+| `vox-core` (Dominio, DB SQLite WAL, DSP, perfiles) | Listo | Tablas `recordings`, `transcripts`, `notes`, `jobs` (`TRANSCRIBE`, `TRANSLATE`, `SYNTHESIZE_MD`) y `metrics`, con migración automática desde esquemas previos. |
+| `vox-rag` (Servicio RAG BM25 ligero) | Listo | Carpetas del Vault, catálogo de títulos y extractos BM25 sin frontmatter. |
+| `vox-service` (Lógica de negocio desacoplada) | Listo | `NoteSynthesisService` con chunking Map-Reduce, `TranscriptionService`, `LazyWhisperService` (features `whisper`, `cuda`, `vulkan` con auto-detección y fallback CPU), filtro de silencios en memoria con remapeo exacto de timestamps, `LlmChain` con `LLM_PROVIDER_ORDER`, parser multi-nota, `ObsidianNoteWriter` y lectura segura de notas. Cero dependencia de SQLite o colas. |
+| `vox-ingestor` (Captura HQ + `--live`) | Listo | Guarda WAV nativo 48 kHz estéreo 16-bit en `AUDIO_ARCHIVE_DIR` sin cargar Whisper al grabar; `--auto-transcribe`, `--auto-note`, `--with-mic`, `--live` e `--input-wav`. |
+| `vox-worker` (Consumidor ligero de cola) | Listo | Solo coordina polling SQLite, recuperación, reintentos y métricas delegando todo el trabajo real a `vox-service`. |
+| `vox-ui` (Panel Studio oscuro + 3 artefactos) | Listo | Sidebar con 6 vistas, biblioteca de grabaciones, reproductor `<audio>` persistente con HTTP Range (`206`), timestamps `[HH:MM:SS]` clicables en transcripciones y notas, solicitud de transcripción/nota bajo demanda y consolas en vivo. |
+| `vox-ingestor` — Captura Windows (WASAPI) | Pendiente | Stub en `crates/vox-ingestor/src/windows_wasapi.rs`. |
+| `vox-service` — Traductor local real (NLLB/ONNX) | Pendiente | Adaptador desacoplado en `crates/vox-service/src/translator.rs` (actualmente simulado). |

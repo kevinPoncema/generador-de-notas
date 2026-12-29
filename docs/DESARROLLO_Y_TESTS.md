@@ -2,7 +2,7 @@
 
 ## 1. Entorno aislado con Docker
 
-La compilación ocurre dentro de un contenedor Ubuntu 24.04 definido en [Dockerfile.builder](../Dockerfile.builder) y orquestado por [docker-compose.yml](../docker-compose.yml).
+La compilación en modo CPU ocurre dentro de un contenedor Ubuntu 24.04 definido en [Dockerfile.builder](../Dockerfile.builder) y orquestado por [docker-compose.yml](../docker-compose.yml).
 
 ### Qué incluye la imagen `vox-pipe-builder:latest`
 - Toolchain estable de Rust (`rustup`, `cargo`, `rustc`).
@@ -15,42 +15,50 @@ La compilación ocurre dentro de un contenedor Ubuntu 24.04 definido en [Dockerf
 Desde `vox-pipe/`:
 
 ```bash
-# Ejecutar toda la suite de tests
+# Ejecutar toda la suite de tests del workspace
 HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose run --rm builder cargo test --workspace
 
-# Verificar compilación rápida sin generar binarios completos
+# Ejecutar tests de vox-service incluyendo módulo Whisper
+HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose run --rm builder cargo test -p vox-service --features whisper
+
+# Verificar compilación rápida solo CPU
 HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose run --rm builder cargo check --workspace
 
-# Compilar binarios debug
+# Compilar binarios debug / release (CPU)
 HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose run --rm builder cargo build --workspace
-
-# Compilar binarios optimizados (release)
 HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose run --rm builder cargo build --workspace --release
+
+# Compilar con aceleración GPU en host con CUDA Toolkit o Vulkan SDK
+cargo build --release -p vox-worker -p vox-ingestor --features cuda
+cargo build --release -p vox-worker -p vox-ingestor --features vulkan
 ```
 
 ---
 
-## 2. Cobertura actual de tests (74 tests)
+## 2. Cobertura actual de tests (91 tests)
 
-Gracias a la inyección de dependencias por *traits* (`AudioCapturer`, `Transcriber`, `SessionControl`, `ProgressReporter`, `TranscriptRepository`, `RagService`, `LlmSynthesizer`, `NoteWriter`, `WorkerRepository`), el flujo completo se prueba sin depender de micrófonos, PulseAudio real, modelos pesados ni llamadas HTTP reales:
+Gracias a la separación en `vox-service` y a la inyección de dependencias por *traits* (`AudioCapturer`, `Transcriber`, `SessionControl`, `ProgressReporter`, `TranscriptRepository`, `RecordingRepository`, `RagService`, `LlmSynthesizer`, `NoteWriter`, `WorkerRepository`, `AudioTranscriptionPipeline`, `NotePipeline`), el flujo completo se prueba sin depender de micrófonos, PulseAudio real, GPU, modelos pesados ni llamadas HTTP reales:
 
 - **`vox-core` (7 tests)**:
-  - Esquema SQLite WAL, inserción de transcripciones con `title` y `context`, reclamación atómica con `UPDATE ... RETURNING`, recuperación de jobs atascados, re-encolado, reintento de fallidos, estadísticas agregadas (`DashboardStats`), migración legacy y métricas.
+  - Ciclo completo de 3 artefactos (`recordings`, `transcripts`, `notes`), cola atómica `TRANSCRIBE`/`TRANSLATE`/`SYNTHESIZE_MD` con `UPDATE ... RETURNING`, recuperación de jobs atascados, re-encolado, reintento de fallidos, estadísticas agregadas (`DashboardStats`), migración segura desde tablas legacy y métricas.
   - Mezcla estéreo→mono, detección de silencio RMS y resampling 48 kHz → 16 kHz.
   - Carga y validación de `profiles/clase.toml`, `reunion.toml` y `charla.toml`.
 - **`vox-rag` (3 tests)**:
   - Descubrimiento de carpetas existentes, catálogo de títulos, ranking BM25 sin frontmatter, límites (`top_k`, `max_catalog_titles`, `max_snippet_chars`) y vaults vacíos/inexistentes.
-- **`vox-ingestor` (39 tests)**:
-  - Modo diferido: happy paths, casos borde (descansos largos sin cortar sesión, pausa/reanudación, silencio puro, transcripción vacía), bad paths, resumen final y consulta `--show-transcript` / `--list-transcripts`.
-  - Modo `--live`: desplazamiento de timestamps reales, `--live` sin `--save-note` (no toca SQLite), `--live --save-note` uniendo trozos tras pausa larga sin volver a invocar Whisper, pausa/reanudación, silencio puro y bad paths de capturador/transcriber.
-- **`vox-worker` (19 tests)**:
-  - **Parser**: múltiples notas delimitadas, enlaces cruzados, limpieza de bloques ` ```markdown `, fallback sin delimitadores y rechazo de respuestas vacías.
-  - **Prompt**: prompt único con contexto explícito del usuario vs inferencia por carpetas del Vault y catálogo RAG.
-  - **LLM Chain**: degradación progresiva entre modelos Gemini antes de OpenRouter verificando exactamente el mismo prompt, clasificación de errores reintentables vs fatales y ausencia de API keys.
-  - **Obsidian**: creación de notas nuevas, **append seguro con merge de frontmatter** cuando la nota ya existe, prioridad de carpeta y protección contra *path traversal*.
-  - **Orquestador**: flujo completo multi-nota + append usando `vox-rag`, encadenamiento `TRANSLATE → SYNTHESIZE_MD`, degradación elegante si falla el RAG, reintentos automáticos hasta `max_attempts` y bad paths fatales (perfil inexistente, error de escritura, error 401).
-- **`vox-ui` (6 tests)**:
-  - Construcción y validación de argumentos CLI de `vox-ingestor`, buffer circular de logs, descubrimiento de perfiles/modelos y endpoints HTTP (`/` HTML, `/api/overview` con estadísticas reales, `/api/transcripts/:id` existente/404 y `/api/jobs/:id/retry`).
+- **`vox-service` (26 tests con `--features whisper`)**:
+  - **Whisper & GPU**: parseo de `WHISPER_USE_GPU`, resolución de plan de backend (`auto`/`true`/`false` con o sin backend compilado), cálculo de hilos (mitad de núcleos, mín. 2), idioma `"es"` por defecto, formato `[HH:MM:SS]` y compactación de silencios con remapeo exacto de timestamps al audio original.
+  - **Audio**: lectura y resampling de WAV 48 kHz estéreo → 16 kHz mono.
+  - **Chunking & NoteSynthesisService**: preservación de textos cortos en 1 bloque, división por líneas con solapamiento en sesiones largas y flujo completo Map-Reduce acumulando tokens y costos.
+  - **Prompt & Parser**: prompt unificado, prompts MAP/REDUCE, delimitadores multi-nota, limpieza de bloques ` ```markdown `, fallback y rechazo de salida vacía.
+  - **LLM Chain**: `LLM_PROVIDER_ORDER` (ej. `openrouter,gemini`), degradación progresiva entre modelos Gemini antes de OpenRouter verificando el mismo prompt, errores reintentables vs fatales y ausencia de keys.
+  - **Obsidian**: creación de notas nuevas, append seguro con merge de frontmatter, prioridad de carpeta y protección contra *path traversal*.
+- **`vox-ingestor` (42 tests)**:
+  - Captura cruda HQ (`RawCaptureOrchestrator`): guardado WAV 48 kHz estéreo sin encolar por defecto, `--auto-note`, slugify y formato de tamaños.
+  - Modo diferido y modo `--live` (+ `--save-note`), mezcla de micrófono, control de sesión, barra de progreso y consulta `--show-transcript` / `--list-transcripts`.
+- **`vox-worker` (6 tests)**:
+  - Consumidor delgado de cola: ejecución de `TRANSCRIBE` (con encadenamiento opcional a nota), `TRANSLATE → SYNTHESIZE_MD`, síntesis multi-nota + append con RAG, degradación elegante ante fallo de RAG, reintentos hasta `max_attempts` y fallos fatales inmediatos.
+- **`vox-ui` (7 tests)**:
+  - Argumentos CLI de `vox-ingestor` (`--audio-dir`, `--auto-transcribe`, `--auto-note`) y `vox-worker` (`--model-path`), buffer circular de logs, catálogo de perfiles/modelos y endpoints HTTP (`/api/overview` con 3 artefactos, `/api/recordings/:id/audio` con HTTP Range `206`, `/api/recordings/:id/transcribe`, `/api/recordings/:id/synthesize`, `/api/notes/:id` y `/api/jobs/:id/retry`).
 
 ---
 

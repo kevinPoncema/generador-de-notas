@@ -1,106 +1,82 @@
 # Arquitectura de `vox-pipe`
 
-## 1. Visión general del pipeline
+## 1. Visión general desacoplada (3 artefactos + servicio independiente)
 
-El sistema está dividido en **dos binarios desacoplados** que se comunican únicamente mediante una base de datos **SQLite en modo WAL**, compartiendo una librería portable (`vox-core`).
+El workspace está dividido en **6 crates** con separación estricta entre **captura**, **lógica de negocio**, **cola de trabajos** e **interfaz web**:
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
-│                        vox-ingestor (Binario 1)                      │
-│                                                                      │
-│  Audio OS (PipeWire/PulseAudio o WASAPI) o archivo .wav              │
+│                       vox-ingestor (Captura HQ)                      │
+│  Audio OS (PipeWire/PulseAudio) → RawWavRecorder (48 kHz estéreo)    │
 │       │                                                              │
 │       ▼                                                              │
-│  WavStreamRecorder (Downmix Mono + Resample 16 kHz + --trim-silence) │
-│       │  (solo termina al recibir 'q' o Ctrl+C del usuario)          │
-│       ▼                                                              │
-│  SimulatedProgressBar + WhisperTranscriber (whisper.cpp local CPU)   │
-│       │                                                              │
-│       ▼                                                              │
-│  SqliteTranscriptRepository ──► INSERT transcripts + INSERT jobs     │
+│  AUDIO_ARCHIVE_DIR/*.wav  +  INSERT recordings en SQLite (WAL)       │
+│  (Opcional: --auto-transcribe / --auto-note encolan TRANSCRIBE)      │
 └───────────────────────────────────────┬──────────────────────────────┘
                                         │
-                                  SQLite (WAL)
-                          transcripts | jobs | metrics
+        SQLite (WAL): recordings | transcripts | notes | jobs | metrics
                                         │
 ┌───────────────────────────────────────▼──────────────────────────────┐
-│                        vox-worker (Binario 2)                        │
-│                                                                      │
-│  claim_next_job() atómico (UPDATE ... RETURNING)                     │
-│       │                                                              │
-│       ├──► TRANSLATE     ──► LocalTranslator ──► encola SYNTHESIZE_MD│
-│       └──► SYNTHESIZE_MD ──► vox-rag (BM25 + catálogo + carpetas)    │
-│                                    │                                 │
-│                                    ▼                                 │
-│                       Prompt único ──► Gemini -> OpenRouter          │
-│                                    │                                 │
-│                                    ▼                                 │
-│                       Parser multi-nota (<<<VOX_NOTE_START>>>)       │
-│                                    │                                 │
-│                                    ▼                                 │
-│                       ObsidianNoteWriter (crear o append seguro)     │
-│                       + registra telemetría en `metrics`             │
+│                     vox-worker (Cola delgada)                        │
+│  claim_next_job() → despacha sin lógica de negocio:                  │
+│    • TRANSCRIBE    → vox_service::LazyWhisperService                 │
+│    • TRANSLATE     → vox_service::NoteSynthesisService::translate    │
+│    • SYNTHESIZE_MD → vox_service::NoteSynthesisService::synthesize   │
+│  Persiste transcripts / notes / metrics y gestiona reintentos        │
+└───────────────────────────────────────┬──────────────────────────────┘
+                                        │
+┌───────────────────────────────────────▼──────────────────────────────┐
+│               vox-service (Lógica de negocio pura)                   │
+│  Sin SQLite ni colas. Reutilizable por worker, CLI, UI o HTTP API.   │
+│    • whisper.rs        → GPU auto (CUDA/Vulkan) + fallback CPU,      │
+│                          filtro silencios + remapeo de timestamps    │
+│    • chunking.rs       → división por líneas con solapamiento        │
+│    • note_service.rs   → síntesis directa o Map-Reduce + RAG + Vault │
+│    • llm_chain.rs      → Gemini / OpenRouter (LLM_PROVIDER_ORDER)    │
+│    • audio_file.rs     → inspección WAV y normalización 16 kHz mono  │
+│    • obsidian.rs       → escritura/append seguro + lectura segura    │
+└──────────────────────────────────────────────────────────────────────┘
+
+┌──────────────────────────────────────────────────────────────────────┐
+│                      vox-ui (Panel Studio local)                     │
+│  Axum en http://127.0.0.1:7878                                       │
+│    • Streaming de audio con HTTP Range (206 Partial Content)         │
+│    • Solicita TRANSCRIBE y SYNTHESIZE_MD bajo demanda en SQLite      │
+│    • Lee notas del Vault con vox_service::read_vault_note_content    │
+│    • Timestamps [HH:MM:SS] clicables sincronizados con el reproductor│
+│    • Controla procesos vox-ingestor y vox-worker                     │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-### ¿Por qué separar `vox-ingestor` y `vox-worker`?
-- **Tolerancia a fallos y modo offline**: si no hay internet o una API falla, la transcripción cruda ya quedó guardada en SQLite y el job puede reintentarse después.
-- **Bajo consumo durante grabaciones**: mientras grabas una clase o reunión larga, solo corre `vox-ingestor` escribiendo audio comprimido a 16 kHz Mono en disco (~0% CPU de inferencia).
+## 2. Crates del workspace
 
----
-
-## 2. Estructura de crates
-
-### `crates/vox-core/` (100% portable)
-Librería compartida sin dependencias de sistema operativo:
-- `src/domain.rs`: Entidades del dominio (`Transcript`, `Job`, `JobType`, `JobStatus`, `Metric`, `AudioChunk`, `TranscriptionResult`) y *traits* (interfaces): `AudioCapturer`, `Transcriber`, `Translator`, `Synthesizer`.
-- `src/db.rs`: Inicialización automática de SQLite con `WAL`, `NORMAL`, `busy_timeout = 5000` y operaciones de cola atómica (`claim_next_job`).
-- `src/dsp.rs`: Mezcla a Mono (`downmix_to_mono`), detección de silencio por energía RMS (`is_silence`) y resampling a 16 kHz (`MonoResampler` con `rubato`).
-- `src/profile.rs`: Parser de archivos `profiles/*.toml` (`Profile`).
-
-### `crates/vox-ingestor/` (Patrón Orquestador + SOLID)
-Diseñado alrededor de **`IngestionOrchestrator`** (`src/orchestrator.rs`), cuyo método `run()` lee como una secuencia clara de pasos delegados a funciones auxiliares pequeñas y colaboradores inyectados por *trait*:
-
-| Archivo | Responsabilidad única (SOLID) |
+| Crate | Responsabilidad |
 |---|---|
-| `src/orchestrator.rs` | Coordina el flujo completo: capturar → validar audio → transcribir con barra de progreso → persistir → limpiar temporales. |
-| `src/source.rs` | Representa y valida la fuente (`CaptureSource::System` o `CaptureSource::App(String)`). |
-| `src/linux_pulse.rs` | Captura en Linux vía `libpulse-binding` / `libpulse-simple-binding`. Usa `@DEFAULT_MONITOR@` para todo el sistema o crea `module-null-sink` + `module-loopback` para aislar una app y restaura el enrutamiento en `Drop`. |
-| `src/windows_wasapi.rs` | Adaptador reservado para WASAPI Process Loopback en Windows (`#[cfg(target_os = "windows")]`). |
-| `src/recorder.rs` | `WavStreamRecorder`: convierte chunks entrantes a 16 kHz Mono en streaming y aplica recorte opcional de silencios con margen natural (`silence_margin_ms`). |
-| `src/control.rs` | `SessionControl` / `CliSessionController`: escucha `p`, `r`, `q` y `Ctrl+C` sin bloquear la captura. |
-| `src/progress.rs` | `ProgressReporter` / `SimulatedProgressBar`: barra animada con curva asíntotica hasta 95% y cierre limpio en 100% o error. |
-| `src/whisper.rs` | `WhisperTranscriber`: ejecuta `whisper.cpp` (`whisper-rs`) en `spawn_blocking`, detecta idioma y formatea timestamps `[HH:MM:SS]`. |
-| `src/audio_file.rs` | `load_wav_as_16khz_mono`: lee cualquier archivo `.wav` y lo normaliza a 16 kHz Mono `f32`. |
-| `src/repository.rs` | `TranscriptRepository` / `SqliteTranscriptRepository`: abstrae la persistencia en SQLite. |
-| `src/main.rs` | Raíz de composición: parsea argumentos CLI, instancia implementaciones concretas y llama al orquestador. |
+| `crates/vox-core/` | Entidades de dominio (`Recording`, `Transcript`, `NoteArtifact`, `Job`, `JobType::Transcribe \| Translate \| SynthesizeMd`), esquema/migraciones SQLite WAL, DSP y perfiles TOML. |
+| `crates/vox-rag/` | Servicio RAG BM25 independiente del Vault (carpetas existentes, catálogo de títulos y extractos). |
+| `crates/vox-service/` | **Toda la lógica de negocio** desacoplada de la cola: `NoteSynthesisService` (directo y Map-Reduce), `TranscriptionService`, `LazyWhisperService` (features opcionales `whisper`, `cuda`, `vulkan`), compactación de silencios con mapa de timestamps, `LlmChain` con prioridad configurable (`LLM_PROVIDER_ORDER`), parser multi-nota, `ObsidianNoteWriter` y `read_vault_note_content`. |
+| `crates/vox-ingestor/` | Captura en alta calidad (`48 kHz estéreo 16-bit WAV`) sin cargar Whisper durante la grabación; soporta `--auto-transcribe`, `--auto-note`, `--with-mic`, `--live` e `--input-wav`. |
+| `crates/vox-worker/` | Consumidor minimalista de cola SQLite (`main.rs`, `orchestrator.rs`, `repository.rs`). |
+| `crates/vox-ui/` | Servidor web + UI oscura con sidebar, biblioteca de 3 artefactos, reproductor `<audio>` persistente, modales de acción, visor de transcripciones/Markdown con timestamps clicables y consolas en vivo. |
 
-### `crates/vox-rag/` (Servicio RAG independiente y ligero)
-Crate completamente desacoplado de LLMs y de `vox-worker` (solo depende de `anyhow` y `serde`):
-- Define el *trait* `RagService` y su implementación local `LocalVaultRag`.
-- Extrae carpetas existentes en el Vault, catálogo acotado de títulos (para enlaces `[[...]]` y detección de notas existentes) y Top-K extractos por BM25 sin frontmatter YAML.
+## 3. Pipeline optimizado para sesiones largas (ej. clases de 2 horas)
 
-### `crates/vox-worker/` (Patrón Orquestador + SOLID)
-- `src/orchestrator.rs`: `WorkerOrchestrator` — coordina recuperación al inicio, reclamación de jobs, consulta al RAG con degradación segura, síntesis, parseo, escritura y reintentos.
-- `src/prompt.rs`: Construye un único `SynthesisPrompt` compartido entre todos los proveedores LLM, con reglas de granularidad (`[notes]` del perfil) y delimitadores `<<<VOX_NOTE_START>>>` / `<<<VOX_NOTE_END>>>`.
-- `src/llm_chain.rs`: Cadena `GeminiProvider -> OpenRouterProvider` con clasificación de errores reintentables (429 / 5xx / red) vs fatales (400 / 401 / sin keys).
-- `src/parser.rs`: Extrae 1..N notas con frontmatter YAML y aplica fallback seguro a 1 nota si el modelo omite delimitadores.
-- `src/obsidian.rs`: `ObsidianNoteWriter` — sanitiza rutas contra *path traversal*, aplica prioridad de carpeta (`context` del usuario > `folder` de la IA > `output_subdir`) y realiza **merge de frontmatter + append fechado** si el archivo ya existe.
-- `src/repository.rs`: *Trait* `WorkerRepository` sobre `vox_core::Database`.
-- `src/translator.rs`: Adaptador para traducción local (`LocalTranslator`).
-- `src/main.rs`: Raíz de composición y bucle asíncrono con Tokio.
+1. **Captura sin inferencia**: `vox-ingestor` graba WAV 48 kHz estéreo 16-bit en disco sin cargar modelos en RAM.
+2. **Transcripción limpia y fiel al reloj original**:
+   - `LazyWhisperService` carga el modelo solo cuando se solicita una transcripción, eligiendo GPU (`WHISPER_USE_GPU=auto|true|false`) con fallback limpio a CPU y limitando hilos (`WHISPER_THREADS` o mitad de núcleos, mín. 2).
+   - `compact_silence_with_time_map` elimina silencios prolongados en memoria (con márgenes de 300 ms pre-roll y 600 ms post-roll) antes de pasar el PCM a `whisper.cpp`, manteniendo el `.wav` intacto y remapeando cada segmento al timestamp `[HH:MM:SS]` exacto del audio original.
+   - Parámetros anti-alucinación activos: `suppress_blank`, `suppress_nst`, `no_speech_thold = 0.6` y `no_context = true`.
+3. **Síntesis Map-Reduce en `vox-service`**:
+   - Si la transcripción supera `VOX_CHUNK_WORD_THRESHOLD` (por defecto `4500` palabras), se divide en bloques de `~2800` palabras respetando líneas completas y con `150` palabras de solapamiento.
+   - **Fase MAP**: extrae conceptos, definiciones, fórmulas LaTeX, ejercicios, tareas/fechas y timestamps por bloque.
+   - **Fase REDUCE**: consolida todos los extractos junto con el contexto RAG del Vault en 1..N notas finales para Obsidian, acumulando tokens y costos de toda la corrida.
 
----
+## 4. Esquema SQLite (3 artefactos + cola)
 
-## 3. Esquema SQLite
+1. **`recordings`** — Artefacto 1: ruta del `.wav` crudo en alta calidad, `sample_rate`, `channels`, `bits_per_sample`, `duration_s`, `file_size_bytes`.
+2. **`transcripts`** — Artefacto 2: texto con timestamps `[HH:MM:SS]` vinculado opcionalmente a `recording_id`.
+3. **`notes`** — Artefacto 3: metadata de cada archivo Markdown creado/anexado en Obsidian vinculado a `recording_id` y `transcript_id`.
+4. **`jobs`** — Cola atómica (`TRANSCRIBE` | `TRANSLATE` | `SYNTHESIZE_MD`) con `recording_id` y `transcript_id` ambos *nullable*.
+5. **`metrics`** — Telemetría de proveedor, tokens, costo USD y rutas generadas.
 
-Al abrir la base de datos por primera vez se aplican:
-- `PRAGMA journal_mode = WAL;` (lecturas y escrituras concurrentes entre `vox-ingestor` y `vox-worker`).
-- `PRAGMA synchronous = NORMAL;`
-- `PRAGMA busy_timeout = 5000;`
-- `PRAGMA foreign_keys = ON;`
-
-Tablas principales:
-1. **`transcripts`**: Fuente de verdad inmutable con el texto crudo de `whisper.cpp`, app de origen, perfil, idioma detectado y duración.
-2. **`jobs`**: Cola de trabajos (`TRANSLATE` | `SYNTHESIZE_MD`) con estado (`PENDING` | `PROCESSING` | `DONE` | `FAILED`), reintentos y log de errores. Los trabajos se reclaman atómicamente con `UPDATE ... RETURNING`.
-3. **`metrics`**: Telemetría por job (proveedor utilizado, tokens de entrada/salida, costo estimado y ruta final de la nota generada).
+Al abrir una base de datos antigua, `Database::init_schema()` migra automáticamente `transcripts` y reconstruye `jobs` de forma segura preservando todos los registros previos.
