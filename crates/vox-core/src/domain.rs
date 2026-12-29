@@ -6,10 +6,43 @@ use std::str::FromStr;
 
 use crate::profile::Profile;
 
-/// Fuente de verdad inmutable producida por el motor de transcripción (whisper.cpp).
+/// Artefacto 1: Audio crudo de alta calidad almacenado en disco para escucha posterior y procesamiento.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Recording {
+    pub id: i64,
+    pub title: String,
+    pub context: Option<String>,
+    pub source_app: String,
+    pub profile: String,
+    pub audio_path: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+    pub duration_s: i64,
+    pub file_size_bytes: i64,
+    pub created_at: String,
+}
+
+/// Datos requeridos para registrar un nuevo artefacto de audio crudo.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewRecording {
+    pub title: String,
+    pub context: Option<String>,
+    pub source_app: String,
+    pub profile: String,
+    pub audio_path: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+    pub duration_s: i64,
+    pub file_size_bytes: i64,
+}
+
+/// Artefacto 2: Transcripción textual inmutable producida por whisper.cpp.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Transcript {
     pub id: i64,
+    pub recording_id: Option<i64>,
     pub title: String,
     pub context: Option<String>,
     pub source_app: String,
@@ -23,6 +56,7 @@ pub struct Transcript {
 /// Datos requeridos para registrar una nueva transcripción.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewTranscript {
+    pub recording_id: Option<i64>,
     pub title: String,
     pub context: Option<String>,
     pub source_app: String,
@@ -32,9 +66,61 @@ pub struct NewTranscript {
     pub audio_duration_s: i64,
 }
 
+/// Artefacto 3: Nota estructurada en Markdown generada en el Vault de Obsidian.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NoteArtifact {
+    pub id: i64,
+    pub recording_id: Option<i64>,
+    pub transcript_id: Option<i64>,
+    pub title: String,
+    pub file_path: String,
+    pub provider: String,
+    pub write_mode: String,
+    pub created_at: String,
+}
+
+/// Datos requeridos para registrar una nota generada.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewNoteArtifact {
+    pub recording_id: Option<i64>,
+    pub transcript_id: Option<i64>,
+    pub title: String,
+    pub file_path: String,
+    pub provider: String,
+    pub write_mode: String,
+}
+
+/// Vista compacta de una transcripción para listar los artefactos de una grabación.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TranscriptSummary {
+    pub id: i64,
+    pub recording_id: Option<i64>,
+    pub title: String,
+    pub detected_lang: String,
+    pub audio_duration_s: i64,
+    pub word_count: usize,
+    pub preview: String,
+    pub created_at: String,
+}
+
+/// Vista agregada de una grabación con sus 3 artefactos y estado en la cola.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecordingOverview {
+    pub recording: Recording,
+    pub transcripts: Vec<TranscriptSummary>,
+    pub notes: Vec<NoteArtifact>,
+    pub active_transcribe_status: Option<String>,
+    pub active_transcribe_job_id: Option<i64>,
+    pub active_transcribe_error: Option<String>,
+    pub active_note_status: Option<String>,
+    pub active_note_job_id: Option<i64>,
+    pub active_note_error: Option<String>,
+}
+
 /// Tipos de trabajos soportados en la cola de procesamiento.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum JobType {
+    Transcribe,
     Translate,
     SynthesizeMd,
 }
@@ -42,6 +128,7 @@ pub enum JobType {
 impl JobType {
     pub fn as_str(&self) -> &'static str {
         match self {
+            JobType::Transcribe => "TRANSCRIBE",
             JobType::Translate => "TRANSLATE",
             JobType::SynthesizeMd => "SYNTHESIZE_MD",
         }
@@ -59,11 +146,27 @@ impl FromStr for JobType {
 
     fn from_str(s: &str) -> Result<Self> {
         match s {
+            "TRANSCRIBE" => Ok(JobType::Transcribe),
             "TRANSLATE" => Ok(JobType::Translate),
             "SYNTHESIZE_MD" => Ok(JobType::SynthesizeMd),
             other => Err(anyhow::anyhow!("Tipo de job desconocido: {other}")),
         }
     }
+}
+
+/// Opciones serializadas en `input_text` para trabajos `TRANSCRIBE`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TranscribeJobOptions {
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub auto_note: bool,
+    #[serde(default)]
+    pub translate_to: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub context: Option<String>,
 }
 
 /// Estados del ciclo de vida de un job en la cola SQLite.
@@ -106,11 +209,12 @@ impl FromStr for JobStatus {
     }
 }
 
-/// Trabajo encolado sobre una transcripción.
+/// Trabajo encolado sobre una grabación o una transcripción.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Job {
     pub id: i64,
-    pub transcript_id: i64,
+    pub recording_id: Option<i64>,
+    pub transcript_id: Option<i64>,
     pub job_type: JobType,
     pub target_lang: Option<String>,
     pub input_text: String,
@@ -124,7 +228,8 @@ pub struct Job {
 /// Datos para encolar un nuevo trabajo.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewJob {
-    pub transcript_id: i64,
+    pub recording_id: Option<i64>,
+    pub transcript_id: Option<i64>,
     pub job_type: JobType,
     pub target_lang: Option<String>,
     pub input_text: String,
@@ -172,7 +277,10 @@ pub struct ProfileStat {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DashboardStats {
+    pub total_recordings: i64,
+    pub total_audio_bytes: i64,
     pub total_transcripts: i64,
+    pub total_notes: i64,
     pub total_audio_duration_s: i64,
     pub jobs_pending: i64,
     pub jobs_processing: i64,
@@ -188,7 +296,8 @@ pub struct DashboardStats {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct JobSummary {
     pub id: i64,
-    pub transcript_id: i64,
+    pub recording_id: Option<i64>,
+    pub transcript_id: Option<i64>,
     pub transcript_title: String,
     pub profile: String,
     pub context: Option<String>,
