@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/vox-core",
     "crates/vox-rag",
+    "crates/vox-service",
     "crates/vox-ingestor",
     "crates/vox-worker",
     "crates/vox-ui",
@@ -17,6 +18,7 @@ license = "MIT"
 [workspace.dependencies]
 vox-core = { path = "crates/vox-core" }
 vox-rag = { path = "crates/vox-rag" }
+vox-service = { path = "crates/vox-service" }
 anyhow = "1.0"
 async-trait = "0.1"
 axum = "0.7"
