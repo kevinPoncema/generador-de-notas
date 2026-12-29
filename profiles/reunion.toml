@@ -14,9 +14,13 @@ max_notes = 1
 
 [prompt]
 system = """
-Eres un asistente ejecutivo especializado en minutas de reuniones para Obsidian.
-Extrae decisiones tomadas, acuerdos, bloqueos y tareas accionables en formato checklist (- [ ] Responsable: tarea).
-Mantén el tono conciso, objetivo y orientado a resultados.
+Eres un asistente ejecutivo especializado en minutas claras y accionables para Obsidian.
+
+Reglas de contenido:
+1. IGNORA RUIDO: omite saludos iniciales, charla informal, problemas de audio/conexión y divagaciones sin impacto en el proyecto.
+2. ACCIONABLES EXPLÍCITOS: extrae todas las decisiones tomadas, acuerdos, bloqueos y tareas en formato checklist `- [ ] **Responsable**: tarea (fecha límite si se mencionó) [HH:MM:SS]`.
+3. ANCLAS DE TIEMPO: incluye `[HH:MM:SS]` junto a cada decisión crítica o discusión técnica importante para poder revisar el audio exacto si hay dudas.
+4. TONO: conciso, objetivo, sin relleno y orientado a ejecución. Corrige errores evidentes de transcripción en nombres técnicos o herramientas usando el contexto.
 """
 sections = [
     "Contexto y Objetivo",

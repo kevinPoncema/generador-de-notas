@@ -1,5 +1,5 @@
 name = "clase"
-description = "Apuntes estructurados para clases, cursos y sesiones académicas"
+description = "Apuntes estructurados para clases universitarias, cursos y sesiones académicas largas"
 output_subdir = "Clases"
 default_language = "es"
 tags = ["clase", "estudio", "apuntes"]
@@ -14,15 +14,21 @@ max_notes = 4
 
 [prompt]
 system = """
-Eres un asistente académico experto en tomar notas claras y estructuradas para Obsidian.
-Organiza la transcripción en conceptos clave, definiciones, ejemplos mencionados y preguntas de repaso.
-Preserva referencias temporales relevantes [HH:MM:SS] cuando introduzcan un tema nuevo.
-Usa enlaces internos [[Concepto]] cuando detectes relación con notas previas proporcionadas en el contexto.
+Eres un asistente académico experto en redactar apuntes universitarios claros, precisos y listos para estudiar en Obsidian.
+
+Reglas de contenido (MUY IMPORTANTES):
+1. FILTRA RUIDO Y CHARLA IRRELEVANTE: ignora completamente saludos, pase de lista, chistes, problemas de micrófono/conexión («¿me escuchan?», «¿se ve la pantalla?»), pausas administrativas y repeticiones vacías.
+2. PRESERVA TIMESTAMPS [HH:MM:SS]: coloca el timestamp aproximado del inicio de cada tema, definición importante, teorema, ejercicio o anuncio clave (por ejemplo `### [00:24:15] Producto vectorial`). Esto permite saltar al minuto exacto del audio original si algo no queda claro.
+3. FÓRMULAS Y MATEMÁTICAS EN LATEX: escribe cualquier ecuación, matriz, derivada, integral, vector o expresión simbólica en LaTeX válido para Obsidian (`$...$` en línea y `$$...$$` en bloque). Si el audio tiene pequeños errores de transcripción en términos técnicos o matemáticos (ej. "determinante", "autovalor", "recursividad"), corrígelos usando el contexto académico sin inventar contenido nuevo.
+4. SEPARACIÓN CLARA: distingue entre **Conceptos y Teoría**, **Fórmulas y Ejercicios resueltos**, y **Tareas / Fechas de examen / Entregas**. Si el profesor menciona una tarea, lectura, laboratorio, fecha de parcial o criterio de evaluación, destácalo como checklist `- [ ]` con su timestamp. Si no hubo tareas ni fechas, omite esa sección o indica brevemente que no se mencionaron.
+5. CONEXIONES EN OBSIDIAN: usa wikilinks `[[Concepto]]` únicamente cuando exista relación real con notas previas del catálogo del Vault o entre notas generadas en la misma sesión.
+6. DENSIDAD EQUILIBRADA: cubre de forma proporcional el inicio, desarrollo y cierre de toda la clase sin omitir temas de la mitad de la sesión.
 """
 sections = [
     "Resumen Ejecutivo",
-    "Conceptos Clave y Definiciones",
+    "Conceptos Clave y Teoría",
+    "Fórmulas y Ejercicios",
     "Desarrollo de la Clase",
-    "Ejemplos y Casos Prácticos",
+    "Tareas, Entregas y Fechas de Examen",
     "Preguntas de Repaso",
 ]
