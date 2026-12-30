@@ -16,7 +16,7 @@ Revisa `.env` (basado en [.env.example](../.env.example)):
 LLM_PROVIDER_ORDER=gemini,openrouter
 
 GEMINI_API_KEY=tu_api_key_de_gemini
-GEMINI_MODEL=gemini-2.5-flash,gemini-2.5-flash-lite
+GEMINI_MODEL=gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite
 
 OPENROUTER_API_KEY=tu_api_key_de_openrouter
 OPENROUTER_MODEL=deepseek/deepseek-v3.2

@@ -8,8 +8,9 @@ use vox_core::domain::SynthesisResult;
 use crate::prompt::SynthesisPrompt;
 
 const DEFAULT_GEMINI_MODELS: &[&str] = &[
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
 ];
 const DEFAULT_OPENROUTER_MODELS: &[&str] = &["deepseek/deepseek-v3.2"];
 const DEFAULT_PROVIDER_ORDER: &[&str] = &["gemini", "openrouter"];
@@ -457,11 +458,19 @@ mod tests {
     fn falls_back_to_default_model_list_when_env_is_missing_or_empty() {
         assert_eq!(
             parse_model_list(None, DEFAULT_GEMINI_MODELS),
-            vec!["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+            vec![
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+                "gemini-3.5-flash-lite"
+            ]
         );
         assert_eq!(
             parse_model_list(Some(" ,  , "), DEFAULT_GEMINI_MODELS),
-            vec!["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+            vec![
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+                "gemini-3.5-flash-lite"
+            ]
         );
     }
 
