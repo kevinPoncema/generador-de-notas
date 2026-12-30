@@ -370,7 +370,13 @@ impl Database {
                 SELECT id, status, error_log
                 FROM jobs
                 WHERE recording_id = ?1 AND job_type = ?2
-                ORDER BY id DESC
+                ORDER BY
+                    CASE status
+                        WHEN 'PROCESSING' THEN 0
+                        WHEN 'PENDING' THEN 1
+                        ELSE 2
+                    END ASC,
+                    id DESC
                 LIMIT 1
                 "#,
                 params![recording_id, job_type.as_str()],
@@ -392,7 +398,13 @@ impl Database {
                 LEFT JOIN transcripts t ON t.id = j.transcript_id
                 WHERE (j.recording_id = ?1 OR t.recording_id = ?1)
                   AND j.job_type IN ('TRANSLATE', 'SYNTHESIZE_MD')
-                ORDER BY j.id DESC
+                ORDER BY
+                    CASE j.status
+                        WHEN 'PROCESSING' THEN 0
+                        WHEN 'PENDING' THEN 1
+                        ELSE 2
+                    END ASC,
+                    j.id DESC
                 LIMIT 1
                 "#,
                 params![recording_id],
@@ -400,6 +412,85 @@ impl Database {
             )
             .optional()
             .context("Error consultando último job de síntesis de nota")
+    }
+
+    /// Busca si ya existe un job activo (PENDING o PROCESSING) de transcripción para una grabación.
+    pub fn find_active_transcribe_job_for_recording(
+        &self,
+        recording_id: i64,
+    ) -> Result<Option<(i64, JobStatus)>> {
+        let row: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                r#"
+                SELECT id, status
+                FROM jobs
+                WHERE recording_id = ?1
+                  AND job_type = 'TRANSCRIBE'
+                  AND status IN ('PENDING', 'PROCESSING')
+                ORDER BY
+                    CASE status WHEN 'PROCESSING' THEN 0 ELSE 1 END ASC,
+                    id ASC
+                LIMIT 1
+                "#,
+                params![recording_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .context("Error verificando transcripción activa")?;
+
+        match row {
+            Some((id, status_raw)) => Ok(Some((id, JobStatus::from_str(&status_raw)?))),
+            None => Ok(None),
+        }
+    }
+
+    /// Busca si ya existe un job activo (PENDING o PROCESSING) de síntesis/traducción para una grabación o transcripción.
+    pub fn find_active_note_job(
+        &self,
+        recording_id: Option<i64>,
+        transcript_id: i64,
+    ) -> Result<Option<(i64, JobStatus)>> {
+        let row: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                r#"
+                SELECT j.id, j.status
+                FROM jobs j
+                LEFT JOIN transcripts t ON t.id = j.transcript_id
+                WHERE j.job_type IN ('TRANSLATE', 'SYNTHESIZE_MD')
+                  AND j.status IN ('PENDING', 'PROCESSING')
+                  AND (
+                      j.transcript_id = ?1
+                      OR (?2 IS NOT NULL AND (j.recording_id = ?2 OR t.recording_id = ?2))
+                  )
+                ORDER BY
+                    CASE j.status WHEN 'PROCESSING' THEN 0 ELSE 1 END ASC,
+                    j.id ASC
+                LIMIT 1
+                "#,
+                params![transcript_id, recording_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .context("Error verificando generación de nota activa")?;
+
+        match row {
+            Some((id, status_raw)) => Ok(Some((id, JobStatus::from_str(&status_raw)?))),
+            None => Ok(None),
+        }
+    }
+
+    /// Elimina un job en estado PENDING (útil para cancelar duplicados en cola).
+    pub fn cancel_pending_job(&self, job_id: i64) -> Result<bool> {
+        let affected = self.conn.execute(
+            r#"
+            DELETE FROM jobs
+            WHERE id = ?1 AND status = 'PENDING'
+            "#,
+            params![job_id],
+        )?;
+        Ok(affected > 0)
     }
 
     fn map_recording_row(row: &Row<'_>) -> rusqlite::Result<Recording> {
