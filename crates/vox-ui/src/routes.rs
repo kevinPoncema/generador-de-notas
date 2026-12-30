@@ -84,6 +84,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/worker/stop", post(stop_worker))
         .route("/api/worker/run-once", post(run_worker_once))
         .route("/api/jobs/:id/retry", post(retry_single_job))
+        .route("/api/jobs/:id/cancel", post(cancel_pending_job))
         .route("/api/jobs/retry-failed", post(retry_failed_jobs))
         .with_state(state)
 }
@@ -304,6 +305,19 @@ async fn request_transcription(
         );
     }
 
+    match db.find_active_transcribe_job_for_recording(recording.id) {
+        Ok(Some((existing_id, status))) => {
+            return api_error(
+                StatusCode::CONFLICT,
+                format!(
+                    "Ya existe una transcripción en curso o pendiente (job #{existing_id}, {status}) para esta grabación"
+                ),
+            );
+        }
+        Ok(None) => {}
+        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+
     let language = req
         .language
         .as_deref()
@@ -423,6 +437,18 @@ fn enqueue_synthesize_for_transcript(
     transcript: &Transcript,
     req: &RequestSynthesizeBody,
 ) -> Response {
+    match db.find_active_note_job(recording_id.or(transcript.recording_id), transcript.id) {
+        Ok(Some((existing_id, status))) => {
+            return api_error(
+                StatusCode::CONFLICT,
+                format!(
+                    "Ya existe una generación de nota en curso o pendiente (job #{existing_id}, {status})"
+                ),
+            );
+        }
+        Ok(None) => {}
+        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
     let translate_to = req
         .translate_to
         .as_deref()
@@ -576,6 +602,22 @@ async fn retry_single_job(State(state): State<AppState>, Path(id): Path<i64>) ->
         Ok(false) => api_error(
             StatusCode::BAD_REQUEST,
             format!("El job #{id} no existe o no está en estado FAILED"),
+        ),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn cancel_pending_job(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    let db = match Database::open(&state.config.db_path) {
+        Ok(db) => db,
+        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+
+    match db.cancel_pending_job(id) {
+        Ok(true) => Json(json!({ "ok": true, "cancelled_job_id": id })).into_response(),
+        Ok(false) => api_error(
+            StatusCode::BAD_REQUEST,
+            format!("El job #{id} no existe o ya no está en estado PENDING"),
         ),
         Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
@@ -743,7 +785,23 @@ mod tests {
             .unwrap();
         assert_eq!(tr_req.status(), StatusCode::OK);
 
+        // Segunda solicitud mientras la primera está PENDING debe rechazarse con 409 CONFLICT
+        let tr_dup = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/recordings/{rid}/transcribe"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"language":"es"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tr_dup.status(), StatusCode::CONFLICT);
+
         let syn_req = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -755,6 +813,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(syn_req.status(), StatusCode::OK);
+
+        // Segunda síntesis mientras hay una activa debe rechazarse con 409 CONFLICT
+        let syn_dup = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/recordings/{rid}/synthesize"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"profile":"reunion"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(syn_dup.status(), StatusCode::CONFLICT);
 
         std::fs::remove_dir_all(&root).unwrap();
     }

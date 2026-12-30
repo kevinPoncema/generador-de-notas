@@ -1518,14 +1518,21 @@
       const latestNote = item.notes[0] || null;
       const ch = r.channels === 1 ? 'Mono' : 'Estéreo';
 
+      const trActive = item.active_transcribe_status === 'PENDING' || item.active_transcribe_status === 'PROCESSING';
+      const ntActive = item.active_note_status === 'PENDING' || item.active_note_status === 'PROCESSING';
+
       // Transcript box state
       let trClass = '';
       let trBadge = '<span class="badge">Pendiente</span>';
       let trBody = '<span class="artifact-preview">Aún no transcrito. Puedes pedir transcripción cuando quieras.</span>';
-      if (item.active_transcribe_status === 'PENDING' || item.active_transcribe_status === 'PROCESSING') {
+      if (item.active_transcribe_status === 'PROCESSING') {
         trClass = 'pending';
-        trBadge = `<span class="badge amber">${esc(item.active_transcribe_status)}</span>`;
-        trBody = `<span class="artifact-preview">En proceso por vox-worker (job #${item.active_transcribe_job_id}).</span>`;
+        trBadge = '<span class="badge blue">PROCESSING</span>';
+        trBody = `<span class="artifact-preview">Transcribiendo ahora en vox-worker (job #${item.active_transcribe_job_id})...</span>`;
+      } else if (item.active_transcribe_status === 'PENDING') {
+        trClass = 'pending';
+        trBadge = '<span class="badge amber">PENDING</span>';
+        trBody = `<span class="artifact-preview">En cola esperando vox-worker (job #${item.active_transcribe_job_id}).</span>`;
       } else if (item.active_transcribe_status === 'FAILED' && !latestTr) {
         trClass = 'failed';
         trBadge = '<span class="badge red">Error</span>';
@@ -1540,10 +1547,14 @@
       let ntClass = '';
       let ntBadge = '<span class="badge">Pendiente</span>';
       let ntBody = '<span class="artifact-preview">Requiere transcripción para sintetizar en Obsidian.</span>';
-      if (item.active_note_status === 'PENDING' || item.active_note_status === 'PROCESSING') {
+      if (item.active_note_status === 'PROCESSING') {
         ntClass = 'pending';
-        ntBadge = `<span class="badge amber">${esc(item.active_note_status)}</span>`;
-        ntBody = `<span class="artifact-preview">Sintetizando nota (job #${item.active_note_job_id}).</span>`;
+        ntBadge = '<span class="badge blue">PROCESSING</span>';
+        ntBody = `<span class="artifact-preview">Sintetizando nota ahora (job #${item.active_note_job_id})...</span>`;
+      } else if (item.active_note_status === 'PENDING') {
+        ntClass = 'pending';
+        ntBadge = '<span class="badge amber">PENDING</span>';
+        ntBody = `<span class="artifact-preview">En cola para sintetizar nota (job #${item.active_note_job_id}).</span>`;
       } else if (item.active_note_status === 'FAILED' && !latestNote) {
         ntClass = 'failed';
         ntBadge = '<span class="badge red">Error</span>';
@@ -1555,6 +1566,18 @@
       } else if (latestTr) {
         ntBody = '<span class="artifact-preview">Lista para sintetizar usando la transcripción actual.</span>';
       }
+
+      const trActionBtn = trActive
+        ? `<button class="btn sm" disabled>${item.active_transcribe_status === 'PROCESSING' ? `Transcribiendo #${item.active_transcribe_job_id}...` : `En cola #${item.active_transcribe_job_id}...`}</button>`
+        : `<button class="btn sm" onclick="openTranscribeModal(${r.id},'${esc(r.profile)}','${esc(r.context || '')}')">${latestTr ? 'Re-transcribir' : 'Transcribir'}</button>`;
+
+      const ntActionBtn = ntActive
+        ? `<button class="btn sm" disabled>${item.active_note_status === 'PROCESSING' ? `Sintetizando #${item.active_note_job_id}...` : `En cola #${item.active_note_job_id}...`}</button>`
+        : latestTr
+          ? `<button class="btn sm" onclick="openSynthesizeModal('/api/recordings/${r.id}/synthesize','Grabación #${r.id}','${esc(r.profile)}','${esc(r.context || '')}')">${latestNote ? 'Regenerar' : 'Generar nota'}</button>`
+          : trActive
+            ? `<button class="btn sm" disabled>Esperando transcripción...</button>`
+            : `<button class="btn sm" onclick="apiAction('/api/recordings/${r.id}/transcribe','POST','Encolado: transcripción + nota',{auto_note:true})">Transcribir + Nota</button>`;
 
       const recJson = esc(JSON.stringify(r));
 
@@ -1602,7 +1625,7 @@
               <div class="artifact-body">${trBody}</div>
               <div class="artifact-actions">
                 ${latestTr ? `<button class="btn sm info" onclick="viewTranscript(${latestTr.id},'${esc(r.profile)}','${esc(r.context || '')}')">Ver texto</button>` : ''}
-                <button class="btn sm" onclick="openTranscribeModal(${r.id},'${esc(r.profile)}','${esc(r.context || '')}')">${latestTr ? 'Re-transcribir' : 'Transcribir'}</button>
+                ${trActionBtn}
               </div>
             </div>
 
@@ -1615,10 +1638,7 @@
               <div class="artifact-body">${ntBody}</div>
               <div class="artifact-actions">
                 ${latestNote ? `<button class="btn sm success" onclick="viewNote(${latestNote.id})">Ver nota</button>` : ''}
-                ${latestTr
-                  ? `<button class="btn sm" onclick="openSynthesizeModal('/api/recordings/${r.id}/synthesize','Grabación #${r.id}','${esc(r.profile)}','${esc(r.context || '')}')">${latestNote ? 'Regenerar' : 'Generar nota'}</button>`
-                  : `<button class="btn sm" onclick="apiAction('/api/recordings/${r.id}/transcribe','POST','Encolado: transcripción + nota',{auto_note:true})">Transcribir + Nota</button>`
-                }
+                ${ntActionBtn}
               </div>
             </div>
           </div>
@@ -1683,7 +1703,13 @@
             <td class="mono">${j.attempts}</td>
             <td class="mono">${esc(j.provider || '—')}</td>
             <td>${detail}</td>
-            <td>${j.status === 'FAILED' ? `<button class="btn sm warn" onclick="apiAction('/api/jobs/${j.id}/retry','POST','Job #${j.id} reencolado')">Reintentar</button>` : ''}</td>
+            <td>${
+              j.status === 'FAILED'
+                ? `<button class="btn sm warn" onclick="apiAction('/api/jobs/${j.id}/retry','POST','Job #${j.id} reencolado')">Reintentar</button>`
+                : j.status === 'PENDING'
+                  ? `<button class="btn sm danger" onclick="apiAction('/api/jobs/${j.id}/cancel','POST','Job #${j.id} cancelado')">Cancelar</button>`
+                  : ''
+            }</td>
           </tr>
         `;
       }).join('');
