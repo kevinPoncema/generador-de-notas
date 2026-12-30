@@ -153,4 +153,79 @@ pub mod lazy {
             Ok(arc)
         }
     }
+
+    /// Enrutador híbrido de transcripción: usa OpenRouter STT (`/api/v1/audio/transcriptions`)
+    /// o Whisper local según `TRANSCRIBE_PROVIDER` (`auto` | `openrouter` | `local`).
+    pub struct HybridTranscriptionService {
+        mode: crate::openrouter_stt::TranscribeProviderMode,
+        openrouter: Option<crate::openrouter_stt::OpenRouterSttService>,
+        local: LazyWhisperService,
+    }
+
+    impl HybridTranscriptionService {
+        pub fn new(
+            mode: crate::openrouter_stt::TranscribeProviderMode,
+            openrouter: Option<crate::openrouter_stt::OpenRouterSttService>,
+            local: LazyWhisperService,
+        ) -> Self {
+            Self {
+                mode,
+                openrouter,
+                local,
+            }
+        }
+
+        pub fn active_mode_label(&self) -> &'static str {
+            use crate::openrouter_stt::TranscribeProviderMode;
+            match self.mode {
+                TranscribeProviderMode::OpenRouter => "openrouter-stt",
+                TranscribeProviderMode::Local => "whisper-local",
+                TranscribeProviderMode::Auto => {
+                    if self.openrouter.is_some() {
+                        "auto (openrouter-stt -> whisper-local)"
+                    } else {
+                        "auto (whisper-local)"
+                    }
+                }
+            }
+        }
+
+        pub async fn transcribe_wav(
+            &self,
+            wav_path: &Path,
+            language_override: Option<&str>,
+        ) -> Result<crate::openrouter_stt::AudioTranscriptionOutput, ServiceError> {
+            use crate::openrouter_stt::{AudioTranscriptionOutput, TranscribeProviderMode};
+            match self.mode {
+                TranscribeProviderMode::Local => {
+                    let result = self.local.transcribe_wav(wav_path, language_override).await?;
+                    Ok(AudioTranscriptionOutput {
+                        result,
+                        provider: "whisper-local".to_string(),
+                        cost_usd: 0.0,
+                    })
+                }
+                TranscribeProviderMode::OpenRouter => {
+                    let Some(cloud) = self.openrouter.as_ref() else {
+                        return Err(ServiceError::fatal(
+                            "TRANSCRIBE_PROVIDER=openrouter requiere OPENROUTER_API_KEY válida",
+                        ));
+                    };
+                    cloud.transcribe_wav(wav_path, language_override).await
+                }
+                TranscribeProviderMode::Auto => {
+                    if let Some(cloud) = self.openrouter.as_ref() {
+                        cloud.transcribe_wav(wav_path, language_override).await
+                    } else {
+                        let result = self.local.transcribe_wav(wav_path, language_override).await?;
+                        Ok(AudioTranscriptionOutput {
+                            result,
+                            provider: "whisper-local".to_string(),
+                            cost_usd: 0.0,
+                        })
+                    }
+                }
+            }
+        }
+    }
 }
