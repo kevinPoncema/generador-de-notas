@@ -4,12 +4,13 @@ use std::path::{Path, PathBuf};
 use tracing::{error, info, warn};
 use vox_core::{
     Job, JobType, NewJob, NewMetric, NewNoteArtifact, NewTranscript, Recording,
-    TranscribeJobOptions, Transcript, TranscriptionResult, Translator,
+    TranscribeJobOptions, Transcript, Translator,
 };
 use vox_rag::RagService;
 use vox_service::{
-    LazyWhisperService, LlmSynthesizer, NoteSynthesisService, NoteWriter, ServiceError,
-    SynthesizeNoteInput, SynthesizedNoteOutput, WriteMode, WrittenNote,
+    AudioTranscriptionOutput, HybridTranscriptionService, LazyWhisperService, LlmSynthesizer,
+    NoteSynthesisService, NoteWriter, ServiceError, SynthesizeNoteInput, SynthesizedNoteOutput,
+    WriteMode, WrittenNote,
 };
 
 use crate::repository::WorkerRepository;
@@ -55,7 +56,7 @@ pub trait AudioTranscriptionPipeline: Send + Sync {
         &self,
         wav_path: &Path,
         language_override: Option<&str>,
-    ) -> Result<TranscriptionResult, ServiceError>;
+    ) -> Result<AudioTranscriptionOutput, ServiceError>;
 }
 
 #[async_trait]
@@ -64,8 +65,24 @@ impl AudioTranscriptionPipeline for LazyWhisperService {
         &self,
         wav_path: &Path,
         language_override: Option<&str>,
-    ) -> Result<TranscriptionResult, ServiceError> {
-        LazyWhisperService::transcribe_wav(self, wav_path, language_override).await
+    ) -> Result<AudioTranscriptionOutput, ServiceError> {
+        let result = LazyWhisperService::transcribe_wav(self, wav_path, language_override).await?;
+        Ok(AudioTranscriptionOutput {
+            result,
+            provider: "whisper-local".to_string(),
+            cost_usd: 0.0,
+        })
+    }
+}
+
+#[async_trait]
+impl AudioTranscriptionPipeline for HybridTranscriptionService {
+    async fn transcribe_wav(
+        &self,
+        wav_path: &Path,
+        language_override: Option<&str>,
+    ) -> Result<AudioTranscriptionOutput, ServiceError> {
+        HybridTranscriptionService::transcribe_wav(self, wav_path, language_override).await
     }
 }
 
@@ -187,14 +204,15 @@ where
         let recording = self.load_recording(recording_id)?;
         let options = parse_transcribe_options(&job.input_text, job.target_lang.as_deref());
 
-        let result = self
+        let output = self
             .transcription_service
             .transcribe_wav(Path::new(&recording.audio_path), options.language.as_deref())
             .await?;
+        let result = output.result;
 
         if result.text.trim().is_empty() {
             return Err(ServiceError::fatal(
-                "Whisper no detectó voz inteligible en la grabación",
+                "El motor de transcripción no detectó voz inteligible en la grabación",
             ));
         }
 
@@ -257,10 +275,10 @@ where
         self.repository
             .insert_metric(&NewMetric {
                 job_id: job.id,
-                provider: "whisper-local".to_string(),
+                provider: output.provider.clone(),
                 tokens_in: 0,
                 tokens_out: 0,
-                cost_usd: 0.0,
+                cost_usd: output.cost_usd,
                 output_path: Some(recording.audio_path),
             })
             .map_err(|e| ServiceError::retryable(e.to_string()))?;
@@ -269,6 +287,8 @@ where
             job_id = job.id,
             recording_id,
             transcript_id,
+            provider = %output.provider,
+            cost_usd = output.cost_usd,
             chained_job_id = ?chained_job_id,
             "Transcripción completada desde la cola"
         );
@@ -521,7 +541,7 @@ mod tests {
     use crate::repository::SqliteWorkerRepository;
 
     struct FakeAudioPipeline {
-        response: Result<TranscriptionResult, ServiceError>,
+        response: Result<vox_core::TranscriptionResult, ServiceError>,
     }
 
     #[async_trait]
@@ -530,11 +550,15 @@ mod tests {
             &self,
             _wav_path: &Path,
             _language_override: Option<&str>,
-        ) -> Result<TranscriptionResult, ServiceError> {
-            self.response.clone().map(|r| TranscriptionResult {
-                detected_lang: r.detected_lang,
-                text: r.text,
-                audio_duration_s: r.audio_duration_s,
+        ) -> Result<AudioTranscriptionOutput, ServiceError> {
+            self.response.clone().map(|r| AudioTranscriptionOutput {
+                result: vox_core::TranscriptionResult {
+                    detected_lang: r.detected_lang,
+                    text: r.text,
+                    audio_duration_s: r.audio_duration_s,
+                },
+                provider: "fake-stt".to_string(),
+                cost_usd: 0.001,
             })
         }
     }
@@ -615,7 +639,7 @@ mod tests {
 
     fn fake_audio_ok() -> FakeAudioPipeline {
         FakeAudioPipeline {
-            response: Ok(TranscriptionResult {
+            response: Ok(vox_core::TranscriptionResult {
                 detected_lang: "es".to_string(),
                 text: "[00:00:00] Audio transcrito desde el worker".to_string(),
                 audio_duration_s: 60,

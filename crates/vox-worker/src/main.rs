@@ -10,8 +10,9 @@ use tracing_subscriber::EnvFilter;
 use vox_core::Database;
 use vox_rag::{LocalVaultRag, RagConfig};
 use vox_service::{
-    normalize_whisper_language, resolve_default_threads, GpuMode, LazyWhisperService, LlmChain,
-    LocalTranslator, NoteSynthesisService, ObsidianNoteWriter,
+    normalize_whisper_language, resolve_default_threads, GpuMode, HybridTranscriptionService,
+    LazyWhisperService, LlmChain, LocalTranslator, NoteSynthesisService, ObsidianNoteWriter,
+    OpenRouterSttConfig, OpenRouterSttService, TranscribeProviderMode,
 };
 
 use crate::orchestrator::{
@@ -47,6 +48,10 @@ struct Cli {
     #[arg(long, env = "WHISPER_USE_GPU", default_value = "auto")]
     use_gpu: String,
 
+    /// Si es true usa el endpoint STT dedicado de OpenRouter; si es false usa Whisper local
+    #[arg(long, env = "USE_OPENROUTER_STT", default_value = "false")]
+    use_openrouter_stt: String,
+
     #[arg(long, default_value_t = 1500)]
     poll_interval_ms: u64,
 
@@ -79,8 +84,15 @@ async fn main() -> Result<()> {
         .unwrap_or_else(resolve_default_threads);
     let default_lang = normalize_whisper_language(Some(&cli.language));
     let gpu_mode = GpuMode::parse(&cli.use_gpu)?;
+    let use_openrouter = TranscribeProviderMode::parse_bool_flag(&cli.use_openrouter_stt)?;
+    let transcribe_mode = TranscribeProviderMode::from_use_openrouter(use_openrouter);
+
+    let local_whisper =
+        LazyWhisperService::new(cli.model_path.clone(), default_lang.clone(), threads, gpu_mode);
+    let openrouter_stt = OpenRouterSttConfig::from_env(default_lang).map(OpenRouterSttService::new);
     let transcription_service =
-        LazyWhisperService::new(cli.model_path.clone(), default_lang, threads, gpu_mode);
+        HybridTranscriptionService::new(transcribe_mode, openrouter_stt, local_whisper);
+    let stt_mode_label = transcription_service.active_mode_label();
 
     let rag = LocalVaultRag::new(
         &cli.vault_path,
@@ -112,6 +124,7 @@ async fn main() -> Result<()> {
     info!(
         db = %cli.db_path.display(),
         vault = %cli.vault_path.display(),
+        stt_provider = stt_mode_label,
         whisper_model = %cli.model_path.display(),
         poll_ms = cli.poll_interval_ms,
         max_attempts = cli.max_attempts,
