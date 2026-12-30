@@ -28,8 +28,10 @@ El workspace está dividido en **6 crates** con separación estricta entre **cap
 ┌───────────────────────────────────────▼──────────────────────────────┐
 │               vox-service (Lógica de negocio pura)                   │
 │  Sin SQLite ni colas. Reutilizable por worker, CLI, UI o HTTP API.   │
+│    • openrouter_stt.rs → endpoint STT dedicado (/api/v1/audio/transcriptions)
+│                          (activable con USE_OPENROUTER_STT=true, bloques 8m)
 │    • whisper.rs        → GPU auto (CUDA/Vulkan) + fallback CPU,      │
-│                          filtro silencios + remapeo de timestamps    │
+│    • silence.rs        → filtro silencios + remapeo de timestamps    │
 │    • chunking.rs       → división por líneas con solapamiento        │
 │    • note_service.rs   → síntesis directa o Map-Reduce + RAG + Vault │
 │    • llm_chain.rs      → Gemini / OpenRouter (LLM_PROVIDER_ORDER)    │

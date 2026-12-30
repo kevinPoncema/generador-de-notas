@@ -35,7 +35,7 @@ cargo build --release -p vox-worker -p vox-ingestor --features vulkan
 
 ---
 
-## 2. Cobertura actual de tests (91 tests)
+## 2. Cobertura actual de tests (94 tests)
 
 Gracias a la separación en `vox-service` y a la inyección de dependencias por *traits* (`AudioCapturer`, `Transcriber`, `SessionControl`, `ProgressReporter`, `TranscriptRepository`, `RecordingRepository`, `RagService`, `LlmSynthesizer`, `NoteWriter`, `WorkerRepository`, `AudioTranscriptionPipeline`, `NotePipeline`), el flujo completo se prueba sin depender de micrófonos, PulseAudio real, GPU, modelos pesados ni llamadas HTTP reales:
 
@@ -45,8 +45,9 @@ Gracias a la separación en `vox-service` y a la inyección de dependencias por 
   - Carga y validación de `profiles/clase.toml`, `reunion.toml` y `charla.toml`.
 - **`vox-rag` (3 tests)**:
   - Descubrimiento de carpetas existentes, catálogo de títulos, ranking BM25 sin frontmatter, límites (`top_k`, `max_catalog_titles`, `max_snippet_chars`) y vaults vacíos/inexistentes.
-- **`vox-service` (26 tests con `--features whisper`)**:
-  - **Whisper & GPU**: parseo de `WHISPER_USE_GPU`, resolución de plan de backend (`auto`/`true`/`false` con o sin backend compilado), cálculo de hilos (mitad de núcleos, mín. 2), idioma `"es"` por defecto, formato `[HH:MM:SS]` y compactación de silencios con remapeo exacto de timestamps al audio original.
+- **`vox-service` (29 tests con `--features whisper`)**:
+  - **OpenRouter STT & Silence**: codificación WAV 16 kHz en memoria, parseo `verbose_json` con remapeo exacto de timestamps por bloque, compactación de silencios con mapa de offsets y parseo de `USE_OPENROUTER_STT` (`true`/`false`).
+  - **Whisper & GPU**: parseo de `WHISPER_USE_GPU`, resolución de plan de backend (`auto`/`true`/`false` con o sin backend compilado), cálculo de hilos (mitad de núcleos, mín. 2), idioma `"es"` por defecto y formato `[HH:MM:SS]`.
   - **Audio**: lectura y resampling de WAV 48 kHz estéreo → 16 kHz mono.
   - **Chunking & NoteSynthesisService**: preservación de textos cortos en 1 bloque, división por líneas con solapamiento en sesiones largas y flujo completo Map-Reduce acumulando tokens y costos.
   - **Prompt & Parser**: prompt unificado, prompts MAP/REDUCE, delimitadores multi-nota, limpieza de bloques ` ```markdown `, fallback y rechazo de salida vacía.
@@ -58,7 +59,7 @@ Gracias a la separación en `vox-service` y a la inyección de dependencias por 
 - **`vox-worker` (6 tests)**:
   - Consumidor delgado de cola: ejecución de `TRANSCRIBE` (con encadenamiento opcional a nota), `TRANSLATE → SYNTHESIZE_MD`, síntesis multi-nota + append con RAG, degradación elegante ante fallo de RAG, reintentos hasta `max_attempts` y fallos fatales inmediatos.
 - **`vox-ui` (7 tests)**:
-  - Argumentos CLI de `vox-ingestor` (`--audio-dir`, `--auto-transcribe`, `--auto-note`) y `vox-worker` (`--model-path`), buffer circular de logs, catálogo de perfiles/modelos y endpoints HTTP (`/api/overview` con 3 artefactos, `/api/recordings/:id/audio` con HTTP Range `206`, `/api/recordings/:id/transcribe`, `/api/recordings/:id/synthesize`, `/api/notes/:id` y `/api/jobs/:id/retry`).
+  - Argumentos CLI de `vox-ingestor` (`--audio-dir`, `--auto-transcribe`, `--auto-note`) y `vox-worker` (`--model-path`), buffer circular de logs, catálogo de perfiles/modelos y endpoints HTTP (`/api/overview` con 3 artefactos, `/api/recordings/:id/audio` con HTTP Range `206`, `/api/recordings/:id/transcribe` y `/synthesize` con protección `409 Conflict` contra duplicados, `/api/notes/:id`, `/api/jobs/:id/retry` y `/api/jobs/:id/cancel`).
 
 ---
 

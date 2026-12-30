@@ -30,7 +30,11 @@ AUDIO_ARCHIVE_DIR=./data/audio
 VOX_DB_PATH=./data/vox_pipe.db
 VOX_PROFILES_DIR=./profiles
 
-# Whisper optimizado para bajo consumo
+# Transcripción STT: true = OpenRouter dedicado (~$0.04/h), false = Whisper local ($0 CPU/GPU)
+USE_OPENROUTER_STT=false
+OPENROUTER_STT_MODEL=openai/whisper-large-v3-turbo,deepgram/nova-3
+
+# Whisper local (cuando USE_OPENROUTER_STT=false)
 # CPU recomendado: ./models/ggml-small-q5_1.bin (~190 MB)
 # GPU recomendado: ./models/ggml-large-v3-turbo-q5_0.bin (~574 MB)
 WHISPER_MODEL_PATH=./models/ggml-small-q5_1.bin
